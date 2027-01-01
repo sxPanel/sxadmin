@@ -6,9 +6,16 @@ FiveM Qbox admin menu with ACE permissions, a dark NUI interface, player tools, 
 
 1. Place this folder in your server resources as `sxAdmin`.
 2. Add `ensure sxAdmin` after `qbx_core` and after your permission sync resources in `server.cfg`. If FxPanel moderation logging is enabled, also ensure `monitor` before this resource.
-3. Use the permission bridge defaults or add the optional ACE permissions from `server.cfg.example`.
-4. Use `/am`, `/adminmenu` or `F10` for the admin panel. Use `/sxadmin_wheel` or `F11` for field controls.
-5. With vehicle permission, sit in an unowned vehicle and use `/admincar` to save it to your character.
+3. Open `config.lua` and work through its numbered sections. Section 1 (setup) and section 2 (integrations) are the ones most servers change. A standard Qbox server with the default scripts needs no other edits.
+4. Put Discord secrets in `secrets.cfg`, never in `config.lua`, because every client downloads that file. Only needed for role tags or admin chat:
+
+   ```
+   set sol_sxadmin_discord_token "YOUR_BOT_TOKEN"
+   set sol_webhook_sxadmin "https://discord.com/api/webhooks/..."
+   ```
+5. Use the permission bridge defaults or add the optional ACE permissions from `server.cfg.example`.
+6. Use `/am`, `/adminmenu` or `F10` for the admin panel. Use `/sxadmin_wheel` or `F11` for field controls.
+7. With vehicle permission, sit in an unowned vehicle and use `/admincar` to save it to your character.
 
 ## Using the menu
 
@@ -91,21 +98,36 @@ If `command` is too broad for your server, remove it from `Config.PermissionBrid
 
 ## Integrations
 
-Edit `config.lua` for your server:
+Everything server-specific lives in `config.lua`. It is split into numbered sections, in the order you should work through them:
 
-- `InventoryResource`: defaults to `ox_inventory`.
-- `FxPanelModeration`: defaults to enabled and calls `exports['monitor']` for warn, kick, ban, and announcements so actions are recorded by FxPanel/txAdmin history. The admin must be authenticated in FxPanel and have the matching `players.warn`, `players.kick`, `players.ban`, or `announcement` permission.
-- `ClothingEvent`: defaults to `citgo_appearance:openEditor`, with illenium as a fallback.
+1. **Setup:** chat command, menu keybind, title, wheel keybind, quick commands, admin car.
+2. **Integrations:** the resource names for the other scripts on your server. A resource that is not started is skipped, and `''` turns an integration off.
+3. **Discord:** role tags, admin chat and webhooks. Secrets go in `secrets.cfg`, never in `config.lua`.
+4. **Permissions:** txAdmin, ACE and external permission bridges.
+5. **Chat & console:** chat autocomplete and the console allowlist.
+6. **Security, data & staff:** cooldowns, data files, staff labels, owned-vehicle map, custom events.
+7. **Content:** items, vehicles, peds, weapons, jobs, gangs, licenses, teleport spots and gym stats.
+
+Integrations in section 2:
+
+- `InventoryResource`: defaults to `ox_inventory`. Used for item give, remove and search, stashes and trunks.
+- `FxPanelModeration`: defaults to enabled and calls `exports['monitor']` for warn, kick, ban and announcements, so actions are recorded in FxPanel/txAdmin history. The admin must be authenticated in FxPanel and have the matching permission.
+- `AppearanceResource`, `ClothingEvent`, `BarberEvent`, `TattooEvent`, `ClothingFallbackEvents`: clothing, barber and tattoo menus. Defaults to `qbx_appearance`.
 - `FuelResource`: defaults to `lc_fuel`.
-- `VehicleKeysResource` and `VehicleKeysEvent`: default to `Renewed-Vehiclekeys` and `vehiclekeys:client:SetOwner`.
-- `HealthResetEvent` / `ReviveEvent`: default to the `visn_are:resetHealthBuffer` medical reset after the built-in revive or heal runs.
-- `JailResource` / `JailExport`: default to `xt-prison` and `SetJailTime`, with `JailEvent` / `UnjailEvent` as fallbacks.
-- `Weather.Resource`: defaults to `Renewed-Weathersync` through its `qb-weathersync` compatibility exports.
-- `Console.AllowedCommands`: only these console commands can be executed unless the admin has `sxAdmin.console.all`.
-- `ChatSuggestions`: controls slash-command autocomplete in the FiveM chat box. This server uses the stock `chat` resource with `qbx_chat_theme`, so suggestions are replayed when either starts. Use `/adminsuggestions` in game to refresh suggestions after a chat/resource restart.
-- `AdminCar.Command` / `AdminCar.Garage`: controls the ps-style current vehicle save command. Leave `Garage = nil` to save it as out, like ps-adminmenu.
-- `PermissionBridge`: maps txAdmin auth and external ACE objects into the menu permissions.
-- `AllowedEvents`: add explicit server/client events for the Events tab.
+- `VehicleKeysResource`, `VehicleKeysEvent`, `VehicleKeyItems`: key handling. Defaults to `Renewed-Vehiclekeys` and `vehiclekeys:client:SetOwner`.
+- `MechanicResource`, `MechanicCustomisationEvent`, `MechanicCustomisationId`, `MechanicCustomisationLabel`: mechanic customisation menu. Defaults to `jg-mechanic`.
+- `MedicalResource` / `MedicalHealExport`: revive uses the `Revive` export on `MedicalResource` (defaults to `qbx_medical`). Set `MedicalHealExport` when your medical resource needs a server call to clear injuries after a revive or heal. For example, `solstice_medical` uses `'Heal'`.
+- `HealthResetEvent` / `ReviveEvent`: client events used when no medical export handles the revive or heal.
+- `JailResource` / `JailExport`: set `JailResource` to your jail script and `JailExport` to its function that takes `(target, minutes)`. Defaults to off (`''`). `JailEvent` / `UnjailEvent` are fallbacks.
+- `Weather`: defaults to `Renewed-Weathersync` through its export, with `qb-weathersync` as the compatibility fallback.
+- `RemoteFeed`: live-view screenshots. Defaults to `screenshot-basic`.
+- `AdminCar.Command` / `AdminCar.Garage`: the admin car save command. Leave `Garage = nil` to save the vehicle as out, like ps-adminmenu.
+- `ChatSuggestions`: slash-command autocomplete in the FiveM chat box. Suggestions are replayed when the chat resources start. Run `/adminsuggestions` in game to refresh them after a chat or resource restart.
+- `Console.AllowedCommands`: only these console commands can run unless the admin has `sxAdmin.console.all`.
+- `PermissionBridge`: maps txAdmin auth and external ACE objects into menu permissions.
+- `AllowedEvents`: explicit server and client events for the Events tab.
+
+Removed since the previous release: the `snipz_lib` dependency. Its three helpers (`round`, `clamp`, `trim`) now live in `shared/utils.lua`.
 
 ## Stored Data
 

@@ -584,7 +584,7 @@ local function spawnVehicle(data)
     giveKeysForVehicle(vehicle, data.keysEvent, data.keysResource)
 end
 
-local trim = Snipz.trim
+local trim = SxAdminUtil.trim
 
 local function vehicleModelName(vehicle)
     local hash = GetEntityModel(vehicle)
@@ -766,7 +766,7 @@ local function openAppearanceEditor(kind)
 end
 
 local function round(value, places)
-    return Snipz.round(value, places or 2)
+    return SxAdminUtil.round(value, places or 2)
 end
 
 local function rotationToDirection(rotation)
@@ -798,7 +798,7 @@ local function cameraFlatDirections(rotation)
     return forward, vector3(forward.y, -forward.x, 0.0)
 end
 
-local clamp = Snipz.clamp
+local clamp = SxAdminUtil.clamp
 
 local function normalizeHeading(heading)
     heading = heading % 360.0

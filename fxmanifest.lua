@@ -10,7 +10,7 @@ ui_page 'web/index.html'
 
 shared_scripts {
     '@ox_lib/init.lua',
-    '@snipz_lib/shared/init.lua',
+    'shared/utils.lua',
     'config.lua'
 }
 
@@ -44,6 +44,5 @@ files {
 
 dependencies {
     'ox_lib',
-    'qbx_core',
-    'snipz_lib'
+    'qbx_core'
 }

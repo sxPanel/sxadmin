@@ -201,9 +201,9 @@ local function now()
     return os.time()
 end
 
-local round = Snipz.round
+local round = SxAdminUtil.round
 
-local clamp = Snipz.clamp
+local clamp = SxAdminUtil.clamp
 
 local function cleanText(value, maxLength)
     value = tostring(value or '')
@@ -252,7 +252,7 @@ local function normalizeCaptureCallback(first, second)
     return errorMessage, imageData
 end
 
-local trim = Snipz.trim
+local trim = SxAdminUtil.trim
 
 local function normalizedPlate(value)
     return trim(value):upper()
@@ -1794,11 +1794,21 @@ local function inventoryResourceStarted()
     return resourceStarted(resourceName)
 end
 
+local function medicalResource()
+    local name = Config.Integrations.MedicalResource
+    if resourceStarted(name) then return name end
+    return nil
+end
+
 local function resetHealthBuffer(target)
-    -- solstice_medical keeps the medical state on the server, so it is reset there rather than by a client event.
-    if resourceStarted('solstice_medical') then
+    -- Some medical systems keep state on the server, so the optional heal export is called there.
+    -- Without one, the configured client event is triggered instead.
+    local medical = medicalResource()
+    local healExport = Config.Integrations.MedicalHealExport
+    if medical and healExport and healExport ~= '' then
         pcall(function()
-            exports.solstice_medical:Heal(target)
+            local api = exports[medical]
+            api[healExport](api, target)
         end)
         return
     end
@@ -1810,8 +1820,8 @@ local function resetHealthBuffer(target)
 end
 
 local function reviveTarget(target)
-    -- solstice_medical is the medical system; qbx_medical stays as the fallback for servers that still run it.
-    local medical = resourceStarted('solstice_medical') and 'solstice_medical' or resourceStarted('qbx_medical') and 'qbx_medical'
+    -- Revive through the configured medical resource when it is running.
+    local medical = medicalResource()
 
     if medical then
         local ok, revived = pcall(function()
