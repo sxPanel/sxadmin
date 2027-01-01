@@ -1,5 +1,10 @@
+local buildCatalog = require 'client.catalog'
+local fieldCamera = require 'client.field_camera'
 local menuOpen = false
 local latestSnapshot = nil
+local wheelOpen = false
+local wheelTargetServerId
+local field = { generation = 0 }
 local frozen = false
 local noclip = false
 local godmode = false
@@ -24,6 +29,8 @@ local noclipCameraDistance = 4.75
 local godmodeVehicle = 0
 local showingBlips = false
 local playerBlips = {}
+local showingPedBlips = false
+local pedBlips = {}
 local spectating = false
 local spectateTargetServerId = nil
 local spectateReturnCoords = nil
@@ -39,7 +46,9 @@ local frozenEntity = 0
 local coordLaser = false
 local voiceMuted = false
 local escortedByServerId = nil
-local spawnedVehicles = {}
+local superJump = false
+local fastRun = false
+local deleteGun = false
 
 local function sendNui(action, payload)
     SendNUIMessage({
@@ -53,6 +62,9 @@ local function sendModeState()
         noclip = noclip == true,
         godmode = godmode == true,
         invisible = invisible == true,
+        superJump = superJump == true,
+        fastRun = fastRun == true,
+        deleteGun = deleteGun == true,
         noclipSpeed = noclipSpeedIndex,
         noclipSpeedValue = noclipSpeeds[noclipSpeedIndex] or noclipSpeeds[2],
         control = controlMode == true,
@@ -104,7 +116,21 @@ local function nuiToast(message, toastType)
     })
 end
 
-local function closeMenu(stopCoordLaser, skipFocusThread)
+local function resetField()
+    fieldCamera.stop()
+    field.generation = field.generation + 1
+    field.pending = nil
+    field.targetName = nil
+    if field.marker then
+        ClearInterval(field.marker)
+        field.marker = nil
+    end
+    wheelOpen = false
+    wheelTargetServerId = nil
+end
+
+local function closeMenu(stopCoordLaser)
+    resetField()
     menuOpen = false
     if stopCoordLaser then
         coordLaser = false
@@ -120,32 +146,31 @@ local function closeMenu(stopCoordLaser, skipFocusThread)
     SetNuiFocus(false, false)
     sendNui('close')
 
-    if not skipFocusThread then
-        CreateThread(function()
-            Wait(50)
-            SetNuiFocusKeepInput(false)
-            SetNuiFocus(false, false)
-        end)
-    end
+    CreateThread(function()
+        Wait(50)
+        if menuOpen or wheelOpen or IsNuiFocused() then return end
+        SetNuiFocusKeepInput(false)
+        SetNuiFocus(false, false)
+    end)
 end
 
 local function requestControl(entity, timeout)
-    if not entity or entity == 0 or not DoesEntityExist(entity) then return false end
+    if not entity or entity == 0 then return false end
 
     timeout = timeout or 750
     local expires = GetGameTimer() + timeout
 
     NetworkRequestControlOfEntity(entity)
-    while DoesEntityExist(entity) and not NetworkHasControlOfEntity(entity) and GetGameTimer() < expires do
+    while not NetworkHasControlOfEntity(entity) and GetGameTimer() < expires do
         NetworkRequestControlOfEntity(entity)
         Wait(0)
     end
 
-    return DoesEntityExist(entity) and NetworkHasControlOfEntity(entity)
+    return NetworkHasControlOfEntity(entity)
 end
 
 local function resourceStarted(resourceName)
-    return type(resourceName) == 'string' and resourceName ~= '' and GetResourceState(resourceName) == 'started'
+    return resourceName and resourceName ~= '' and GetResourceState(resourceName) == 'started'
 end
 
 local function txAdminBridgeEnabled()
@@ -162,7 +187,6 @@ CreateThread(function()
 end)
 
 local function loadModel(model)
-    if type(model) ~= 'string' and type(model) ~= 'number' then return nil end
     local hash = type(model) == 'number' and model or joaat(model)
     if not IsModelInCdimage(hash) then return nil end
 
@@ -179,8 +203,7 @@ end
 local function currentVehicle()
     local ped = PlayerPedId()
     if IsPedInAnyVehicle(ped, false) then
-        local vehicle = GetVehiclePedIsIn(ped, false)
-        if vehicle ~= 0 and DoesEntityExist(vehicle) then return vehicle end
+        return GetVehiclePedIsIn(ped, false)
     end
 
     return 0
@@ -252,7 +275,7 @@ local function applyGodmodeState(state)
     godmodeVehicle = state and vehicle or 0
 end
 
-local function releaseControlledState(skipSettle)
+local function releaseControlledState()
     controlledByServerId = nil
 
     local ped = PlayerPedId()
@@ -264,9 +287,7 @@ local function releaseControlledState(skipSettle)
         FreezeEntityPosition(vehicle, false)
     end
 
-    if not skipSettle then
-        settleEntityOnGround(entity)
-    end
+    settleEntityOnGround(entity)
     SetPlayerControl(PlayerId(), true, 0)
 end
 
@@ -349,7 +370,6 @@ local function getStreamedPlayerPed(serverId)
 end
 
 local function revivePed(payload)
-    payload = type(payload) == 'table' and payload or {}
     local ped = PlayerPedId()
     local coords = GetEntityCoords(ped)
 
@@ -360,30 +380,26 @@ local function revivePed(payload)
     ClearPlayerWantedLevel(PlayerId())
     SetEntityHealth(ped, GetEntityMaxHealth(ped))
 
-    local reviveEvent = type(payload.reviveEvent) == 'string' and payload.reviveEvent or ''
-    local healthResetEvent = type(payload.healthResetEvent) == 'string' and payload.healthResetEvent or ''
-
-    if reviveEvent ~= '' then
-        TriggerEvent(reviveEvent)
+    if payload and payload.reviveEvent then
+        TriggerEvent(payload.reviveEvent)
     end
-    if healthResetEvent ~= '' and healthResetEvent ~= reviveEvent then
-        TriggerEvent(healthResetEvent)
+    if payload and payload.healthResetEvent and payload.healthResetEvent ~= payload.reviveEvent then
+        TriggerEvent(payload.healthResetEvent)
     end
 end
 
 local function resetHealthBuffer(data)
-    data = type(data) == 'table' and data or {}
-    local eventName = type(data.healthResetEvent) == 'string' and data.healthResetEvent or ''
+    local eventName = data and data.healthResetEvent
     if eventName and eventName ~= '' then
         TriggerEvent(eventName)
     end
 end
 
 local function setVehicleFuel(vehicle, amount, resourceName)
-    if not vehicle or vehicle == 0 or not DoesEntityExist(vehicle) then return false end
+    if not vehicle or vehicle == 0 then return false end
 
     amount = tonumber(amount) or 100.0
-    if not requestControl(vehicle) then return false end
+    requestControl(vehicle)
     SetVehicleFuelLevel(vehicle, amount + 0.0)
 
     if resourceStarted(resourceName) then
@@ -400,8 +416,8 @@ local function setVehicleFuel(vehicle, amount, resourceName)
 end
 
 local function repairVehicle(vehicle)
-    if not vehicle or vehicle == 0 or not DoesEntityExist(vehicle) then return false end
-    if not requestControl(vehicle) then return false end
+    if not vehicle or vehicle == 0 then return false end
+    requestControl(vehicle)
     SetVehicleFixed(vehicle)
     SetVehicleDeformationFixed(vehicle)
     SetVehicleDirtLevel(vehicle, 0.0)
@@ -414,9 +430,9 @@ local function repairVehicle(vehicle)
 end
 
 local function maxVehicleMods(vehicle)
-    if not vehicle or vehicle == 0 or not DoesEntityExist(vehicle) then return false end
+    if not vehicle or vehicle == 0 then return false end
 
-    if not requestControl(vehicle) then return false end
+    requestControl(vehicle)
     SetVehicleModKit(vehicle, 0)
 
     for modType = 0, 49 do
@@ -437,12 +453,9 @@ local function maxVehicleMods(vehicle)
 end
 
 local function giveKeysForVehicle(vehicle, eventName, resourceName)
-    if not vehicle or vehicle == 0 or not DoesEntityExist(vehicle) then return false end
+    if not vehicle or vehicle == 0 then return false end
 
     local plate = GetVehicleNumberPlateText(vehicle)
-    eventName = type(eventName) == 'string' and eventName or ''
-    resourceName = type(resourceName) == 'string' and resourceName or ''
-
     if resourceStarted(resourceName) then
         local ok, result = pcall(function()
             return exports[resourceName]:addKey(plate)
@@ -459,8 +472,8 @@ local function giveKeysForVehicle(vehicle, eventName, resourceName)
 end
 
 local function flipVehicle(vehicle)
-    if not vehicle or vehicle == 0 or not DoesEntityExist(vehicle) then return false end
-    if not requestControl(vehicle) then return false end
+    if not vehicle or vehicle == 0 then return false end
+    requestControl(vehicle)
     local coords = GetEntityCoords(vehicle)
     SetEntityCoords(vehicle, coords.x, coords.y, coords.z + 1.0, false, false, false, false)
     SetEntityRotation(vehicle, 0.0, 0.0, GetEntityHeading(vehicle), 2, true)
@@ -469,8 +482,8 @@ local function flipVehicle(vehicle)
 end
 
 local function deleteVehicle(vehicle)
-    if not vehicle or vehicle == 0 or not DoesEntityExist(vehicle) then return false end
-    if not requestControl(vehicle) then return false end
+    if not vehicle or vehicle == 0 then return false end
+    requestControl(vehicle)
     SetEntityAsMissionEntity(vehicle, true, true)
     DeleteVehicle(vehicle)
     if DoesEntityExist(vehicle) then
@@ -480,8 +493,8 @@ local function deleteVehicle(vehicle)
 end
 
 local function cleanVehicle(vehicle)
-    if not vehicle or vehicle == 0 or not DoesEntityExist(vehicle) then return false end
-    if not requestControl(vehicle) then return false end
+    if not vehicle or vehicle == 0 then return false end
+    requestControl(vehicle)
     SetVehicleDirtLevel(vehicle, 0.0)
     WashDecalsFromVehicle(vehicle, 1.0)
     return true
@@ -535,7 +548,7 @@ local function setEscortState(adminServerId, active)
 end
 
 local function spawnVehicle(data)
-    local model = data and type(data.model) == 'string' and data.model:sub(1, 80) or ''
+    local model = data and data.model
     if not model or model == '' then return end
 
     local hash = loadModel(model)
@@ -556,10 +569,7 @@ local function spawnVehicle(data)
         return
     end
 
-    SetEntityAsMissionEntity(vehicle, true, true)
-    spawnedVehicles[#spawnedVehicles + 1] = vehicle
-
-    local plate = data and type(data.plate) == 'string' and data.plate or ''
+    local plate = data.plate
     if not plate or plate == '' then
         plate = ('ADM%04d'):format(math.random(0, 9999))
     end
@@ -574,9 +584,7 @@ local function spawnVehicle(data)
     giveKeysForVehicle(vehicle, data.keysEvent, data.keysResource)
 end
 
-local function trim(value)
-    return tostring(value or ''):gsub('^%s*(.-)%s*$', '%1')
-end
+local trim = Snipz.trim
 
 local function vehicleModelName(vehicle)
     local hash = GetEntityModel(vehicle)
@@ -590,6 +598,10 @@ local function vehicleModelName(vehicle)
         if ok and type(vehicleData) == 'table' then
             model = vehicleData.model or vehicleData.name
         end
+    end
+
+    if not model or model == '' then
+        model = GetEntityArchetypeName(vehicle)
     end
 
     if not model or model == '' then
@@ -631,42 +643,35 @@ local function getVehicleProperties(vehicle)
 end
 
 local function saveAdminVehicle()
-    local ped = PlayerPedId()
     local vehicle = currentVehicle()
 
     if vehicle == 0 then
-        nuiToast('You need to be inside a vehicle to use admincar.', 'error')
-        return
-    end
-
-    if GetPedInVehicleSeat(vehicle, -1) ~= ped then
-        nuiToast('You need to be driving the vehicle to save it.', 'error')
-        return
+        nuiToast('Sit in the vehicle you want to own first.', 'error')
+        return false
     end
 
     local model, hash = vehicleModelName(vehicle)
     if not model or model == '' then
-        nuiToast('This vehicle model is not configured in qbx_core.', 'error')
-        return
+        nuiToast('Could not identify this vehicle model.', 'error')
+        return false
     end
 
     local props = getVehicleProperties(vehicle)
     props.plate = trim(props.plate or GetVehicleNumberPlateText(vehicle)):upper()
     props.model = hash
 
-    TriggerServerEvent('snipz_adminmenu:server:adminAction', {
+    TriggerServerEvent('sxAdmin:server:adminAction', {
         action = 'vehicle.admincar',
+        netId = NetworkGetNetworkIdFromEntity(vehicle),
         model = model,
         hash = hash,
         plate = props.plate,
         props = props
     })
+    return true
 end
 
 local function giveVehicleKeys(eventName, resourceName)
-    eventName = type(eventName) == 'string' and eventName or ''
-    resourceName = type(resourceName) == 'string' and resourceName or ''
-
     if (not eventName or eventName == '') and (not resourceName or resourceName == '') then
         nuiToast('Vehicle key event is not configured.', 'warning')
         return
@@ -687,7 +692,7 @@ local function giveVehicleKeys(eventName, resourceName)
 end
 
 local function openMechanicCustomisation(data)
-    local eventName = data and type(data.mechanicEvent) == 'string' and data.mechanicEvent or ''
+    local eventName = data and data.mechanicEvent
     if not eventName or eventName == '' then
         nuiToast('Mechanic customisation event is not configured.', 'warning')
         return
@@ -701,9 +706,7 @@ local function openMechanicCustomisation(data)
     end
 
     closeMenu()
-    local mechanicId = data and type(data.mechanicId) == 'string' and data.mechanicId or 'bennys'
-    local mechanicLabel = data and type(data.mechanicLabel) == 'string' and data.mechanicLabel or mechanicId
-    TriggerEvent(eventName, mechanicId, mechanicLabel)
+    TriggerEvent(eventName, data.mechanicId or 'bennys', data.mechanicLabel or data.mechanicId or 'Mechanic')
 end
 
 local function setCuffedState(state)
@@ -731,15 +734,39 @@ local function clothingEventAvailable(eventName)
     end
 
     if eventName:find('illenium%-appearance') then
-        return resourceStarted('illenium-appearance')
+        return resourceStarted('illenium-appearance') or resourceStarted('qbx_appearance')
+    end
+
+    if eventName:find('qbx_appearance', 1, true) then
+        return resourceStarted('qbx_appearance')
     end
 
     return true
 end
 
+-- Section sets mirror qbx_appearance config.shopSections; opening through the export skips shop charges.
+local appearanceSections = {
+    clothing = { model = true, headBlend = true, faceFeatures = true, headOverlays = true,
+                 eyeColor = true, hair = true, components = true, props = true, tattoos = true },
+    barber = { hair = true, headOverlays = true },
+    tattoo = { tattoos = true },
+}
+
+local function openAppearanceEditor(kind)
+    local resourceName = Config.Integrations.AppearanceResource
+    if not resourceStarted(resourceName) then return false end
+
+    local ok, err = pcall(function()
+        exports[resourceName]:startPlayerCustomization(nil, { sections = appearanceSections[kind] })
+    end)
+    if not ok then
+        print(('[sxAdmin] %s startPlayerCustomization failed: %s'):format(resourceName, err))
+    end
+    return ok
+end
+
 local function round(value, places)
-    local multiplier = 10 ^ (places or 2)
-    return math.floor((tonumber(value) or 0.0) * multiplier + 0.5) / multiplier
+    return Snipz.round(value, places or 2)
 end
 
 local function rotationToDirection(rotation)
@@ -771,9 +798,7 @@ local function cameraFlatDirections(rotation)
     return forward, vector3(forward.y, -forward.x, 0.0)
 end
 
-local function clamp(value, minValue, maxValue)
-    return math.max(minValue, math.min(maxValue, value))
-end
+local clamp = Snipz.clamp
 
 local function normalizeHeading(heading)
     heading = heading % 360.0
@@ -1139,7 +1164,8 @@ local function setSpectateShellHidden(hidden)
     end
 end
 
-local function setNoclipState(state, skipCameraEase)
+local function setNoclipState(state)
+    fieldCamera.stop()
     noclip = state
     local ped = PlayerPedId()
     local entity = currentVehicle() ~= 0 and currentVehicle() or ped
@@ -1190,7 +1216,7 @@ local function setNoclipState(state, skipCameraEase)
         SetEntityHasGravity(entity, true)
         FreezeEntityPosition(entity, false)
         SetEntityVelocity(entity, 0.0, 0.0, 0.0)
-        stopNoclipCamera(skipCameraEase and 0 or 225)
+        stopNoclipCamera(225)
         noclipEntity = 0
         noclipPosition = nil
     end
@@ -1247,7 +1273,51 @@ local function updateBlips()
     end
 end
 
-local function setSpectate(targetServerId, targetCoords, skipReturnTeleport)
+local function clearPedBlips()
+    for _, blip in pairs(pedBlips) do
+        if DoesBlipExist(blip) then RemoveBlip(blip) end
+    end
+    pedBlips = {}
+end
+
+local function updatePedBlips()
+    local active = {}
+
+    for _, ped in ipairs(GetGamePool('CPed')) do
+        -- population type 7 = mission/script-created peds
+        if not IsPedAPlayer(ped) and GetEntityPopulationType(ped) == 7 then
+            active[ped] = true
+            local blip = pedBlips[ped]
+            if not blip or not DoesBlipExist(blip) then
+                blip = AddBlipForEntity(ped)
+                pedBlips[ped] = blip
+                SetBlipSprite(blip, 280)
+                SetBlipScale(blip, 0.6)
+                SetBlipColour(blip, IsPedDeadOrDying(ped, true) and 1 or 47)
+                SetBlipAsShortRange(blip, false)
+                SetBlipCategory(blip, 7)
+
+                local script = GetEntityScript(ped)
+                local label = ('Ped %s'):format(GetEntityModel(ped))
+                if script and script ~= '' then label = ('%s (%s)'):format(label, script) end
+                if NetworkGetEntityIsNetworked(ped) then label = ('%s [net %s]'):format(label, NetworkGetNetworkIdFromEntity(ped)) end
+                BeginTextCommandSetBlipName('STRING')
+                AddTextComponentString(label)
+                EndTextCommandSetBlipName(blip)
+            end
+        end
+    end
+
+    for ped, blip in pairs(pedBlips) do
+        if not active[ped] then
+            if DoesBlipExist(blip) then RemoveBlip(blip) end
+            pedBlips[ped] = nil
+        end
+    end
+end
+
+local function setSpectate(targetServerId, targetCoords)
+    fieldCamera.stop()
     targetServerId = tonumber(targetServerId)
     spectateRequestId = spectateRequestId + 1
     local requestId = spectateRequestId
@@ -1257,7 +1327,7 @@ local function setSpectate(targetServerId, targetCoords, skipReturnTeleport)
             controlMode = false
             controlTargetServerId = nil
             sendModeState()
-            TriggerServerEvent('snipz_adminmenu:server:controlStop')
+            TriggerServerEvent('sxAdmin:server:controlStop')
         end
 
         if spectating then
@@ -1268,7 +1338,7 @@ local function setSpectate(targetServerId, targetCoords, skipReturnTeleport)
         local ped = PlayerPedId()
         setSpectateShellHidden(false)
 
-        if spectateReturnCoords and not skipReturnTeleport then
+        if spectateReturnCoords then
             teleportTo({
                 x = spectateReturnCoords.x,
                 y = spectateReturnCoords.y,
@@ -1324,7 +1394,7 @@ local function setSpectate(targetServerId, targetCoords, skipReturnTeleport)
             controlMode = false
             controlTargetServerId = nil
             sendModeState()
-            TriggerServerEvent('snipz_adminmenu:server:controlStop')
+            TriggerServerEvent('sxAdmin:server:controlStop')
         end
         if spectateReturnCoords and not spectating then
             teleportTo({
@@ -1374,24 +1444,20 @@ local function setSpectate(targetServerId, targetCoords, skipReturnTeleport)
     })
 end
 
-RegisterCommand(Config.Command, function()
+local function toggleAdminMenu()
     if menuOpen then
         closeMenu()
         return
     end
 
-    TriggerServerEvent('snipz_adminmenu:server:open')
-end, false)
+    TriggerServerEvent('sxAdmin:server:open')
+end
 
+RegisterCommand(Config.Command, toggleAdminMenu, false)
+if Config.MenuAlias and Config.MenuAlias ~= '' and Config.MenuAlias ~= Config.Command then
+    RegisterCommand(Config.MenuAlias, toggleAdminMenu, false)
+end
 RegisterKeyMapping(Config.Command, 'Open admin menu', 'keyboard', Config.Keybind)
-
-RegisterCommand(Config.NoclipCommand or Config.NoClipCommand or 'noclip', function()
-    TriggerServerEvent('snipz_adminmenu:server:adminAction', {
-        action = 'self.noclip'
-    })
-end, false)
-
-RegisterKeyMapping(Config.NoclipCommand or Config.NoClipCommand or 'noclip', 'Toggle admin noclip', 'keyboard', Config.NoclipKeybind or Config.NoClipKeybind or '')
 
 RegisterCommand(Config.CoordFinderCommand or 'coordfinder', function()
     if coordLaser and not menuOpen then
@@ -1412,9 +1478,16 @@ end
 
 RegisterCommand(Config.AdminCar.Command, saveAdminVehicle, false)
 
-RegisterNetEvent('snipz_adminmenu:client:admincar', saveAdminVehicle)
+RegisterNetEvent('sxAdmin:client:admincar', saveAdminVehicle)
 RegisterNetEvent('ps-adminmenu:client:Admincar', saveAdminVehicle)
 RegisterNetEvent('ps-adminmenu:client:admincar', saveAdminVehicle)
+
+RegisterNetEvent('sxAdmin:client:vehicleOwned', function(netId, plate)
+    local vehicle = currentVehicle()
+    if vehicle == 0 or NetworkGetNetworkIdFromEntity(vehicle) ~= netId then return end
+    if trim(GetVehicleNumberPlateText(vehicle)):upper() ~= plate then return end
+    giveKeysForVehicle(vehicle, Config.Integrations.VehicleKeysEvent, Config.Integrations.VehicleKeysResource)
+end)
 
 RegisterNUICallback('ready', function(_, cb)
     cb({ ok = true })
@@ -1426,13 +1499,217 @@ RegisterNUICallback('close', function(_, cb)
 end)
 
 RegisterNUICallback('refresh', function(_, cb)
-    TriggerServerEvent('snipz_adminmenu:server:requestSnapshot')
+    TriggerServerEvent('sxAdmin:server:requestSnapshot')
     cb({ ok = true })
 end)
 
+local function sendMenuAction(data)
+    if type(data) ~= 'table' then return false end
+    if data.action == 'vehicle.admincar' then return saveAdminVehicle() end
+
+    TriggerServerEvent('sxAdmin:server:adminAction', data)
+    return true
+end
+
 RegisterNUICallback('action', function(data, cb)
-    TriggerServerEvent('snipz_adminmenu:server:adminAction', data)
+    cb({ ok = sendMenuAction(data) })
+end)
+
+-- ---------------------------------------------------------------------------
+-- F11 field controls
+-- ---------------------------------------------------------------------------
+
+local function wheelTargetFromAim()
+    local ray = cameraRaycast(Config.Wheel.MaxDistance or 40.0)
+    local entity = ray.entity
+    if entity and entity ~= 0 and DoesEntityExist(entity) and IsEntityAPed(entity) and IsPedAPlayer(entity) then
+        local playerIndex = NetworkGetPlayerIndexFromPed(entity)
+        if playerIndex ~= -1 then
+            return GetPlayerServerId(playerIndex)
+        end
+    end
+    return nil
+end
+
+local function wheelTargetNearby()
+    local origin = GetEntityCoords(PlayerPedId())
+    local bestId, bestDistance = nil, Config.Wheel.NearbyRadius or 5.0
+    for _, playerIndex in ipairs(GetActivePlayers()) do
+        if playerIndex ~= PlayerId() then
+            local distance = #(GetEntityCoords(GetPlayerPed(playerIndex)) - origin)
+            if distance <= bestDistance then
+                bestId, bestDistance = GetPlayerServerId(playerIndex), distance
+            end
+        end
+    end
+    return bestId
+end
+
+local function fieldCameraPlayer(id, warn)
+    if not menuOpen or not wheelOpen or not id or id == cache.serverId then return end
+    local permissions = latestSnapshot.self.permissions
+    if not (permissions.all or permissions.spectate) then return end
+    local player = snapshotPlayer(id)
+    local staff = snapshotPlayer(cache.serverId)
+    if not player or not staff then return end
+    if player.bucket ~= staff.bucket then
+        if warn then nuiToast('Camera unavailable in a different routing bucket.', 'warning') end
+        return
+    end
+    return player
+end
+
+local function trackFieldTarget(id)
+    if field.marker then
+        ClearInterval(field.marker)
+        field.marker = nil
+    end
+    wheelTargetServerId = id
+    local restorePed = spectating and getStreamedPlayerPed(spectateTargetServerId) or 0
+    fieldCamera.start(fieldCameraPlayer(id, true), noclipCamera, restorePed, nuiToast)
+    if not id then return end
+
+    local lastX, lastY
+    local generation = field.generation
+    field.marker = SetInterval(function()
+        if not wheelOpen or generation ~= field.generation or wheelTargetServerId ~= id then return end
+        local index = GetPlayerFromServerId(id)
+        local ped = index ~= -1 and GetPlayerPed(index) or 0
+        local visible, x, y
+        if ped ~= 0 and DoesEntityExist(ped) and IsEntityOnScreen(ped) and IsEntityVisible(ped) then
+            local head = GetPedBoneCoords(ped, 31086, 0.0, 0.0, 0.0)
+            visible, x, y = GetScreenCoordFromWorldCoord(head.x, head.y, head.z + 0.30)
+        end
+        if not visible then
+            if not lastX then return end
+            lastX, lastY = nil, nil
+            sendNui('fieldMarker', { id = id, visible = false })
+            return
+        end
+        if lastX and math.abs(x - lastX) < 0.0005 and math.abs(y - lastY) < 0.0005 then return end
+        lastX, lastY = x, y
+        sendNui('fieldMarker', { id = id, x = x, y = y, visible = true })
+    end, 33)
+end
+
+local function closeWheel()
+    if wheelOpen then closeMenu() end
+end
+
+local function openWheel(fromPanel)
+    if wheelOpen then
+        closeWheel()
+        return
+    end
+    if field.pending or (menuOpen and not fromPanel) then return end
+    if coordLaser then
+        gameNotify('Stop the coordinate finder before opening field controls.', 'inform')
+        return
+    end
+
+    local generation = field.generation
+    field.pending = true
+    local ok, access = pcall(lib.callback.await, 'sxAdmin:server:wheelAccess', false, true)
+    if generation ~= field.generation then return end
+    if not ok or not access or not access.allowed or (not access.snapshot and #access.allowed == 0) then
+        field.pending = nil
+        gameNotify('No quick actions available for your rank.', 'error')
+        return
+    end
+
+    local targetServerId = wheelTargetFromAim() or wheelTargetNearby() or cache.serverId
+    if generation ~= field.generation then return end
+    field.pending = nil
+    if coordLaser then return end
+    local targetIndex = GetPlayerFromServerId(targetServerId)
+    menuOpen = access.snapshot ~= nil
+    if menuOpen then
+        buildCatalog(access.snapshot)
+        latestSnapshot = access.snapshot
+    end
+    wheelOpen = true
+    wheelTargetServerId = targetServerId
+    field.targetName = targetIndex ~= -1 and GetPlayerName(targetIndex) or nil
+    SetNuiFocus(true, true)
+    SetNuiFocusKeepInput(false)
+    sendNui('wheel', {
+        open = true,
+        limited = not menuOpen,
+        snapshot = access.snapshot,
+        fieldKey = Config.Wheel.Keybind,
+        segments = access.allowed,
+        target = {
+            id = targetServerId,
+            name = field.targetName or 'Unknown',
+            self = targetServerId == cache.serverId
+        }
+    })
+    if not menuOpen then trackFieldTarget(targetServerId) end
+end
+
+RegisterCommand(Config.Wheel.Command, function()
+    openWheel(false)
+end, false)
+
+RegisterKeyMapping(Config.Wheel.Command, 'Admin field controls', 'keyboard', Config.Wheel.Keybind)
+
+RegisterNUICallback('openField', function(_, cb)
+    local allowed = menuOpen and not wheelOpen
+    cb({ ok = allowed })
+    if allowed then openWheel(true) end
+end)
+
+RegisterNUICallback('fieldTarget', function(data, cb)
+    if not wheelOpen or not menuOpen then
+        cb({ ok = false })
+        return
+    end
+    local id = type(data) == 'table' and tonumber(data.id) or nil
+    trackFieldTarget(snapshotPlayer(id) and id or nil)
     cb({ ok = true })
+end)
+
+RegisterNUICallback('fieldPanel', function(_, cb)
+    local allowed = wheelOpen and menuOpen
+    if allowed then resetField() end
+    cb({ ok = allowed })
+end)
+
+RegisterNUICallback('wheelRun', function(data, cb)
+    local action = type(data) == 'table' and data.action or nil
+    local targetServerId = wheelTargetServerId
+    local allowed = false
+    for _, segment in ipairs(Config.Wheel.Segments) do
+        if segment == action then allowed = true end
+    end
+    local index = targetServerId and GetPlayerFromServerId(targetServerId) or -1
+    local validTarget = index ~= -1 and field.targetName ~= nil and GetPlayerName(index) == field.targetName
+    allowed = allowed and wheelOpen and not menuOpen and validTarget
+    closeWheel()
+    if allowed then
+        allowed = sendMenuAction({ action = action, target = targetServerId })
+    elseif targetServerId and not validTarget then
+        gameNotify('That player is no longer available.', 'error')
+    end
+    cb({ ok = allowed })
+end)
+
+RegisterNUICallback('wheelClose', function(_, cb)
+    closeWheel()
+    cb({ ok = true })
+end)
+
+RegisterNUICallback('accountHistory', function(data, cb)
+    cb(lib.callback.await('sxAdmin:server:accountHistory', false, data) or { ok = false })
+end)
+
+RegisterNUICallback('housing', function(data, cb)
+    local result = lib.callback.await('sxAdmin:server:housing', false, data) or { ok = false }
+    cb(result)
+    if result.ok then
+        closeMenu(true)
+        SetTimeout(150, function() ExecuteCommand('housingadmin') end)
+    end
 end)
 
 RegisterNUICallback('coordTool', function(data, cb)
@@ -1445,11 +1722,13 @@ RegisterNUICallback('coordTool', function(data, cb)
 end)
 
 RegisterNUICallback('remoteFeed', function(data, cb)
-    TriggerServerEvent('snipz_adminmenu:server:requestRemoteFeed', data and data.targets or {})
+    TriggerServerEvent('sxAdmin:server:requestRemoteFeed', data and data.targets or {})
     cb({ ok = true })
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:open', function(snapshot)
+RegisterNetEvent('sxAdmin:client:open', function(snapshot)
+    resetField()
+    buildCatalog(snapshot)
     latestSnapshot = snapshot
     menuOpen = true
     SetNuiFocus(true, true)
@@ -1457,46 +1736,52 @@ RegisterNetEvent('snipz_adminmenu:client:open', function(snapshot)
     sendNui('open', snapshot)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:snapshot', function(snapshot)
+RegisterNetEvent('sxAdmin:client:snapshot', function(snapshot)
     latestSnapshot = snapshot
+    if wheelOpen and menuOpen then
+        fieldCamera.refresh(fieldCameraPlayer(wheelTargetServerId))
+    end
     sendNui('snapshot', snapshot)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:toast', function(data)
-    data = type(data) == 'table' and data or {}
+RegisterNetEvent('sxAdmin:client:toast', function(data)
+    data = data or {}
     nuiToast(data.message or 'Action complete.', data.type or 'inform')
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:announcement', function(data)
+RegisterNetEvent('sxAdmin:client:announcement', function(data)
     sendNui('announcement', data)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:staffMessage', function(data)
+RegisterNetEvent('sxAdmin:client:staffMessage', function(data)
     sendNui('staffMessage', data)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:actionResult', function(data)
+RegisterNetEvent('sxAdmin:client:actionResult', function(data)
     sendNui('actionResult', data)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:remoteFeedFrame', function(data)
+RegisterNetEvent('sxAdmin:client:remoteFeedFrame', function(data)
     sendNui('remoteFeedFrame', data)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:forceClose', function()
+RegisterNetEvent('sxAdmin:client:forceClose', function()
     closeMenu(true)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:coordFinder', function()
+RegisterNetEvent('sxAdmin:client:coordFinder', function()
     startCoordFinder()
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:revive', function(payload)
+RegisterNetEvent('sxAdmin:client:copyCoords', function(format)
+    copyCoordToClipboard('player', format, format)
+end)
+
+RegisterNetEvent('sxAdmin:client:revive', function(payload)
     revivePed(payload)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:heal', function(data)
-    data = type(data) == 'table' and data or {}
+RegisterNetEvent('sxAdmin:client:heal', function(data)
     local ped = PlayerPedId()
     SetEntityHealth(ped, GetEntityMaxHealth(ped))
     ClearPedBloodDamage(ped)
@@ -1506,8 +1791,7 @@ RegisterNetEvent('snipz_adminmenu:client:heal', function(data)
     resetHealthBuffer(data)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:resetStatus', function(data)
-    data = type(data) == 'table' and data or {}
+RegisterNetEvent('sxAdmin:client:resetStatus', function(data)
     local ped = PlayerPedId()
     ClearPedBloodDamage(ped)
     ClearPedTasks(ped)
@@ -1517,21 +1801,21 @@ RegisterNetEvent('snipz_adminmenu:client:resetStatus', function(data)
     resetHealthBuffer(data)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:setArmor', function(amount)
+RegisterNetEvent('sxAdmin:client:setArmor', function(amount)
     SetPedArmour(PlayerPedId(), math.max(0, math.min(100, tonumber(amount) or 0)))
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:voiceMute', function(state)
+RegisterNetEvent('sxAdmin:client:voiceMute', function(state)
     voiceMuted = state == true
     NetworkSetVoiceActive(not voiceMuted)
     nuiToast(voiceMuted and 'You were voice-muted by staff.' or 'Voice mute removed.', voiceMuted and 'warning' or 'inform')
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:kill', function()
+RegisterNetEvent('sxAdmin:client:kill', function()
     SetEntityHealth(PlayerPedId(), 0)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:freeze', function(state)
+RegisterNetEvent('sxAdmin:client:freeze', function(state)
     if state ~= true then
         releaseFrozenState()
         return
@@ -1544,26 +1828,142 @@ RegisterNetEvent('snipz_adminmenu:client:freeze', function(state)
     FreezeEntityPosition(frozenEntity, true)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:slap', function()
+RegisterNetEvent('sxAdmin:client:slap', function()
     local ped = PlayerPedId()
     SetPedToRagdoll(ped, 2500, 2500, 0, false, false, false)
     ApplyForceToEntity(ped, 1, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0, 0, false, true, true, false, true)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:explode', function()
+RegisterNetEvent('sxAdmin:client:explode', function()
     local coords = GetEntityCoords(PlayerPedId())
     AddExplosion(coords.x, coords.y, coords.z, 2, 1.0, true, false, 1.0)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:burn', function()
+RegisterNetEvent('sxAdmin:client:burn', function()
     StartEntityFire(PlayerPedId())
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:ragdoll', function()
+RegisterNetEvent('sxAdmin:client:ragdoll', function()
     SetPedToRagdoll(PlayerPedId(), 5000, 5000, 0, false, false, false)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:handsUp', function()
+local function loadAnimDict(dict)
+    RequestAnimDict(dict)
+    local expires = GetGameTimer() + 2000
+    while not HasAnimDictLoaded(dict) and GetGameTimer() < expires do Wait(0) end
+    return HasAnimDictLoaded(dict)
+end
+
+local trolls = {}
+
+trolls.launch = function(ped)
+    local vehicle = GetVehiclePedIsIn(ped, false)
+    if vehicle ~= 0 then
+        requestControl(vehicle)
+        ApplyForceToEntity(vehicle, 1, 0.0, 0.0, 60.0, 0.0, 0.0, 0.0, 0, false, true, true, false, true)
+        return
+    end
+    SetPedToRagdoll(ped, 6000, 6000, 0, false, false, false)
+    ApplyForceToEntity(ped, 1, 0.0, 0.0, 60.0, 0.0, 0.0, 0.0, 0, false, true, true, false, true)
+end
+
+trolls.drunk = function(ped)
+    local clipset = 'move_m@drunk@verydrunk'
+    RequestAnimSet(clipset)
+    local expires = GetGameTimer() + 2000
+    while not HasAnimSetLoaded(clipset) and GetGameTimer() < expires do Wait(0) end
+    SetPedMovementClipset(ped, clipset, 1.0)
+    SetPedIsDrunk(ped, true)
+    ShakeGameplayCam('DRUNK_SHAKE', 2.0)
+    SetTimecycleModifier('Drunk')
+    SetTimecycleModifierStrength(0.8)
+    SetTimeout(30000, function()
+        ped = PlayerPedId()
+        ResetPedMovementClipset(ped, 1.0)
+        SetPedIsDrunk(ped, false)
+        StopGameplayCamShaking(true)
+        ClearTimecycleModifier()
+    end)
+end
+
+trolls.dance = function(ped)
+    if IsPedInAnyVehicle(ped, false) then return end
+    if loadAnimDict('anim@amb@nightclub@dancers@crowddance_facedj@hi_intensity') then
+        TaskPlayAnim(ped, 'anim@amb@nightclub@dancers@crowddance_facedj@hi_intensity', 'hi_dance_facedj_09_v2_male^1', 8.0, -8.0, 15000, 1, 0, false, false, false)
+    end
+end
+
+trolls.flashbang = function(ped)
+    PlaySoundFrontend(-1, 'Bed', 'WastedSounds', true)
+    SetTimecycleModifier('BombCamFlash')
+    ShakeGameplayCam('SMALL_EXPLOSION_SHAKE', 1.0)
+    SetPedToRagdoll(ped, 1500, 1500, 0, false, false, false)
+    CreateThread(function()
+        for strength = 10, 0, -1 do
+            SetTimecycleModifierStrength(strength / 10)
+            Wait(400)
+        end
+        ClearTimecycleModifier()
+    end)
+end
+
+trolls.popTires = function(ped)
+    local vehicle = GetVehiclePedIsIn(ped, false)
+    if vehicle == 0 then return end
+    requestControl(vehicle)
+    for wheel = 0, 7 do SetVehicleTyreBurst(vehicle, wheel, true, 1000.0) end
+end
+
+trolls.killEngine = function(ped)
+    local vehicle = GetVehiclePedIsIn(ped, false)
+    if vehicle == 0 then return end
+    requestControl(vehicle)
+    SetVehicleEngineHealth(vehicle, -1.0)
+    SetVehicleEngineOn(vehicle, false, true, true)
+end
+
+RegisterNetEvent('sxAdmin:client:troll', function(kind)
+    local fn = trolls[kind]
+    if fn then fn(PlayerPedId()) end
+end)
+
+RegisterNetEvent('sxAdmin:client:clearArea', function(radius)
+    radius = tonumber(radius) or 30.0
+    local coords = GetEntityCoords(PlayerPedId())
+    local vehicles, peds = 0, 0
+
+    for _, ped in ipairs(GetGamePool('CPed')) do
+        if not IsPedAPlayer(ped) and not IsPedInAnyVehicle(ped, false) and #(coords - GetEntityCoords(ped)) <= radius then
+            requestControl(ped)
+            SetEntityAsMissionEntity(ped, true, true)
+            DeleteEntity(ped)
+            peds = peds + 1
+        end
+    end
+
+    for _, vehicle in ipairs(GetGamePool('CVehicle')) do
+        if #(coords - GetEntityCoords(vehicle)) <= radius then
+            local occupied = false
+            for seat = -1, GetVehicleMaxNumberOfPassengers(vehicle) - 1 do
+                local occupant = GetPedInVehicleSeat(vehicle, seat)
+                if occupant ~= 0 and IsPedAPlayer(occupant) then occupied = true break end
+            end
+            if not occupied then
+                for seat = -1, GetVehicleMaxNumberOfPassengers(vehicle) - 1 do
+                    local occupant = GetPedInVehicleSeat(vehicle, seat)
+                    if occupant ~= 0 then DeleteEntity(occupant) end
+                end
+                deleteVehicle(vehicle)
+                vehicles = vehicles + 1
+            end
+        end
+    end
+
+    ClearAreaOfProjectiles(coords.x, coords.y, coords.z, radius, 0)
+    nuiToast(('Cleared %d vehicles and %d NPCs.'):format(vehicles, peds), 'success')
+end)
+
+RegisterNetEvent('sxAdmin:client:handsUp', function()
     local ped = PlayerPedId()
     RequestAnimDict('missminuteman_1ig_2')
     local expires = GetGameTimer() + 1500
@@ -1576,27 +1976,27 @@ RegisterNetEvent('snipz_adminmenu:client:handsUp', function()
     end
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:seatVehicle', function()
+RegisterNetEvent('sxAdmin:client:seatVehicle', function()
     seatInNearestVehicle()
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:escort', function(adminServerId, active)
+RegisterNetEvent('sxAdmin:client:escort', function(adminServerId, active)
     setEscortState(adminServerId, active == true)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:setCuffed', function(state)
+RegisterNetEvent('sxAdmin:client:setCuffed', function(state)
     setCuffedState(state)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:teleport', function(coords)
+RegisterNetEvent('sxAdmin:client:teleport', function(coords)
     teleportTo(coords)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:spectate', function(targetServerId, targetCoords)
+RegisterNetEvent('sxAdmin:client:spectate', function(targetServerId, targetCoords)
     setSpectate(targetServerId, targetCoords)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:controlStart', function(targetServerId, targetCoords)
+RegisterNetEvent('sxAdmin:client:controlStart', function(targetServerId, targetCoords)
     targetServerId = tonumber(targetServerId)
     if not targetServerId then return end
 
@@ -1611,7 +2011,7 @@ RegisterNetEvent('snipz_adminmenu:client:controlStart', function(targetServerId,
     nuiToast('Control started. Use WASD, Shift, Alt, E/Q. Press Esc to stop.', 'inform')
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:controlStop', function()
+RegisterNetEvent('sxAdmin:client:controlStop', function()
     local wasControlling = controlMode
     controlMode = false
     controlTargetServerId = nil
@@ -1627,7 +2027,7 @@ RegisterNetEvent('snipz_adminmenu:client:controlStop', function()
     end
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:controlledState', function(adminServerId, active)
+RegisterNetEvent('sxAdmin:client:controlledState', function(adminServerId, active)
     adminServerId = tonumber(adminServerId)
 
     if active and adminServerId then
@@ -1645,7 +2045,7 @@ RegisterNetEvent('snipz_adminmenu:client:controlledState', function(adminServerI
     end
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:controlInput', function(adminServerId, input)
+RegisterNetEvent('sxAdmin:client:controlInput', function(adminServerId, input)
     if controlledByServerId ~= tonumber(adminServerId) or type(input) ~= 'table' then return end
 
     local ped = PlayerPedId()
@@ -1680,17 +2080,19 @@ RegisterNetEvent('snipz_adminmenu:client:controlInput', function(adminServerId, 
     lastControlledInputAt = GetGameTimer()
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:clothing', function(data)
+RegisterNetEvent('sxAdmin:client:clothing', function(data)
+    if openAppearanceEditor('clothing') then return end
+
     local events = {}
 
     if type(data) == 'string' then
         events[#events + 1] = data
     elseif type(data) == 'table' then
-        if type(data.event) == 'string' and data.event ~= '' then
+        if data.event and data.event ~= '' then
             events[#events + 1] = data.event
         end
         for _, eventName in ipairs(data.fallbacks or {}) do
-            if type(eventName) == 'string' and eventName ~= '' then
+            if eventName and eventName ~= '' then
                 events[#events + 1] = eventName
             end
         end
@@ -1711,10 +2113,16 @@ RegisterNetEvent('snipz_adminmenu:client:clothing', function(data)
     TriggerEvent(events[1])
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:appearanceAction', function(data)
+RegisterNetEvent('sxAdmin:client:appearanceAction', function(data)
     if type(data) ~= 'table' then return end
 
     if data.action == 'reset' then
+        if resourceStarted(Config.Integrations.AppearanceResource) then
+            TriggerEvent(('%s:client:reloadSkin'):format(Config.Integrations.AppearanceResource))
+            nuiToast('Appearance reloaded from saved skin.', 'inform')
+            return
+        end
+
         local ped = PlayerPedId()
         SetPedDefaultComponentVariation(ped)
         ClearPedProp(ped, 0)
@@ -1726,8 +2134,9 @@ RegisterNetEvent('snipz_adminmenu:client:appearanceAction', function(data)
         return
     end
 
+    if (data.action == 'barber' or data.action == 'tattoo') and openAppearanceEditor(data.action) then return end
+
     local eventName = data.action == 'barber' and data.barberEvent or data.action == 'tattoo' and data.tattooEvent or nil
-    eventName = type(eventName) == 'string' and eventName or ''
     if not eventName or eventName == '' then
         nuiToast('Appearance integration is not configured.', 'warning')
         return
@@ -1741,7 +2150,7 @@ RegisterNetEvent('snipz_adminmenu:client:appearanceAction', function(data)
     TriggerEvent(eventName)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:setPed', function(model)
+RegisterNetEvent('sxAdmin:client:setPed', function(model)
     local hash = loadModel(model)
     if not hash or not IsModelAPed(hash) then
         nuiToast('Ped model could not be loaded.', 'error')
@@ -1753,18 +2162,17 @@ RegisterNetEvent('snipz_adminmenu:client:setPed', function(model)
     SetModelAsNoLongerNeeded(hash)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:giveWeapon', function(weapon, ammo)
-    if type(weapon) ~= 'string' and type(weapon) ~= 'number' then return end
+RegisterNetEvent('sxAdmin:client:giveWeapon', function(weapon, ammo)
     local hash = type(weapon) == 'number' and weapon or joaat(weapon)
     GiveWeaponToPed(PlayerPedId(), hash, tonumber(ammo) or 120, false, true)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:clearWeapons', function()
+RegisterNetEvent('sxAdmin:client:clearWeapons', function()
     RemoveAllPedWeapons(PlayerPedId(), true)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:vehicle', function(data)
-    if type(data) ~= 'table' or not data.type then return end
+RegisterNetEvent('sxAdmin:client:vehicle', function(data)
+    if not data or not data.type then return end
 
     if data.type == 'spawn' then
         spawnVehicle(data)
@@ -1803,12 +2211,12 @@ RegisterNetEvent('snipz_adminmenu:client:vehicle', function(data)
     end
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:toggleNoclip', function()
+RegisterNetEvent('sxAdmin:client:toggleNoclip', function()
     setNoclipState(not noclip)
     nuiToast(noclip and 'Noclip enabled with godmode and invisibility.' or 'Noclip disabled.', 'inform')
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:toggleGodmode', function()
+RegisterNetEvent('sxAdmin:client:toggleGodmode', function()
     noclipForcedGodmode = false
     noclipLandingGodmode = false
     noclipLandingGodmodeStartedAt = 0
@@ -1818,7 +2226,7 @@ RegisterNetEvent('snipz_adminmenu:client:toggleGodmode', function()
     nuiToast(godmode and 'Godmode enabled.' or 'Godmode disabled.', 'inform')
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:toggleInvisible', function()
+RegisterNetEvent('sxAdmin:client:toggleInvisible', function()
     noclipForcedInvisible = false
     invisible = not invisible
     applyAdminVisibility(currentVehicle() ~= 0 and currentVehicle() or PlayerPedId())
@@ -1826,20 +2234,179 @@ RegisterNetEvent('snipz_adminmenu:client:toggleInvisible', function()
     nuiToast(invisible and 'Invisibility enabled.' or 'Invisibility disabled.', 'inform')
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:toggleBlips', function()
+local function aimedVehicle()
+    local ped = PlayerPedId()
+    local from = GetEntityCoords(ped)
+    local to = GetOffsetFromEntityInWorldCoords(ped, 0.0, 8.0, 0.0)
+    local handle = StartShapeTestCapsule(from.x, from.y, from.z, to.x, to.y, to.z, 1.5, 10, ped, 7)
+    local status, hit, entity
+    repeat
+        status, hit, _, _, entity = GetShapeTestResult(handle)
+        if status == 1 then Wait(0) end
+    until status ~= 1
+    if hit == 1 and entity ~= 0 and IsEntityAVehicle(entity) then return entity end
+    return closestVehicle(5.0)
+end
+
+local function adminLockpick(data)
+    local vehicle = currentVehicle()
+    if vehicle == 0 then vehicle = aimedVehicle() end
+    if vehicle == 0 then
+        nuiToast('No vehicle in front of you.', 'error')
+        return
+    end
+
+    requestControl(vehicle)
+    SetVehicleDoorsLocked(vehicle, 1)
+    SetVehicleDoorsLockedForAllPlayers(vehicle, false)
+    SetVehicleNeedsToBeHotwired(vehicle, false)
+    SetVehicleAlarm(vehicle, false)
+    pcall(function() Entity(vehicle).state:set('doorslockstate', 1, true) end)
+    giveKeysForVehicle(vehicle, data.keysEvent, data.keysResource)
+    PlaySoundFrontend(-1, 'Remote_Control_Open', 'PI_Menu_Sounds', true)
+    nuiToast(('Unlocked %s and granted keys.'):format(GetVehicleNumberPlateText(vehicle)), 'success')
+end
+
+local function adminDoor()
+    if GetResourceState('ox_doorlock') ~= 'started' then
+        nuiToast('ox_doorlock is not running.', 'error')
+        return
+    end
+
+    local door = exports.ox_doorlock:getClosestDoor()
+    if not door or not door.id or (door.distance and door.distance > 5.0) then
+        nuiToast('No door lock nearby.', 'error')
+        return
+    end
+
+    TriggerServerEvent('sxAdmin:server:adminAction', {
+        action = 'door.set',
+        doorId = door.id,
+        state = door.state == 1 and 0 or 1
+    })
+end
+
+local function teleportToWaypoint()
+    local blip = GetFirstBlipInfoId(8)
+    if not DoesBlipExist(blip) then
+        nuiToast('Set a waypoint first.', 'error')
+        return
+    end
+
+    local coords = GetBlipInfoIdCoord(blip)
+    local ped = PlayerPedId()
+    local entity = currentVehicle() ~= 0 and currentVehicle() or ped
+
+    DoScreenFadeOut(250)
+    while not IsScreenFadedOut() do Wait(0) end
+    FreezeEntityPosition(entity, true)
+
+    local groundZ
+    for z = 1000.0, 0.0, -25.0 do
+        SetEntityCoordsNoOffset(entity, coords.x, coords.y, z, false, false, false)
+        RequestCollisionAtCoord(coords.x, coords.y, z)
+        Wait(20)
+        local found, gz = GetGroundZFor_3dCoord(coords.x, coords.y, z, false)
+        if found then
+            groundZ = gz
+            break
+        end
+    end
+
+    SetEntityCoordsNoOffset(entity, coords.x, coords.y, (groundZ or 200.0) + 1.0, false, false, false)
+    FreezeEntityPosition(entity, false)
+    DoScreenFadeIn(250)
+    nuiToast(groundZ and 'Teleported to waypoint.' or 'Teleported (no ground found).', groundZ and 'success' or 'warning')
+end
+
+local function startDeleteGunLoop()
+    CreateThread(function()
+        while deleteGun do
+            local playerId = PlayerId()
+            if IsPlayerFreeAiming(playerId) then
+                local aiming, entity = GetEntityPlayerIsFreeAimingAt(playerId)
+                if aiming and entity ~= 0 and not IsPedAPlayer(entity) then
+                    local coords = GetEntityCoords(entity)
+                    DrawMarker(0, coords.x, coords.y, coords.z + 1.5, 0, 0, 0, 0, 0, 0, 0.4, 0.4, 0.4, 255, 120, 40, 200, true, true, 2, false, nil, nil, false)
+                    if IsControlJustPressed(0, 38) then
+                        if IsEntityAPed(entity) and IsPedInAnyVehicle(entity, false) then
+                            entity = GetVehiclePedIsIn(entity, false)
+                        end
+                        if not (IsEntityAVehicle(entity) and IsPedAPlayer(GetPedInVehicleSeat(entity, -1))) then
+                            requestControl(entity)
+                            SetEntityAsMissionEntity(entity, true, true)
+                            DeleteEntity(entity)
+                        end
+                    end
+                end
+                Wait(0)
+            else
+                Wait(150)
+            end
+        end
+    end)
+end
+
+local function startMovementLoop()
+    CreateThread(function()
+        while superJump or fastRun do
+            local playerId = PlayerId()
+            if superJump then SetSuperJumpThisFrame(playerId) end
+            if fastRun then
+                SetRunSprintMultiplierForPlayer(playerId, 1.49)
+                RestorePlayerStamina(playerId, 1.0)
+            end
+            Wait(0)
+        end
+        SetRunSprintMultiplierForPlayer(PlayerId(), 1.0)
+    end)
+end
+
+RegisterNetEvent('sxAdmin:client:tool', function(data)
+    if type(data) ~= 'table' then return end
+    local tool = data.type
+
+    if tool == 'lockpick' then
+        adminLockpick(data)
+    elseif tool == 'door' then
+        adminDoor()
+    elseif tool == 'waypoint' then
+        teleportToWaypoint()
+    elseif tool == 'deleteGun' then
+        deleteGun = not deleteGun
+        if deleteGun then startDeleteGunLoop() end
+        nuiToast(deleteGun and 'Delete gun on: aim at an entity and press E.' or 'Delete gun off.', 'inform')
+    elseif tool == 'superJump' or tool == 'fastRun' then
+        local wasRunning = superJump or fastRun
+        if tool == 'superJump' then superJump = not superJump else fastRun = not fastRun end
+        if (superJump or fastRun) and not wasRunning then startMovementLoop() end
+        local on = tool == 'superJump' and superJump or fastRun
+        nuiToast(('%s %s.'):format(tool == 'superJump' and 'Super jump' or 'Fast run', on and 'enabled' or 'disabled'), 'inform')
+    end
+
+    sendModeState()
+end)
+
+RegisterNetEvent('sxAdmin:client:toggleBlips', function()
     showingBlips = not showingBlips
     if not showingBlips then clearPlayerBlips() end
     nuiToast(showingBlips and 'Player blips enabled.' or 'Player blips disabled.', 'inform')
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:setWeather', function(weather)
+RegisterNetEvent('sxAdmin:client:togglePedBlips', function()
+    showingPedBlips = not showingPedBlips
+    if not showingPedBlips then clearPedBlips() end
+    nuiToast(showingPedBlips and 'Script ped blips enabled.' or 'Script ped blips disabled.', 'inform')
+end)
+
+RegisterNetEvent('sxAdmin:client:setWeather', function(weather)
     if type(weather) ~= 'string' or weather == '' then return end
     SetWeatherTypeOvertimePersist(weather, 15.0)
     SetWeatherTypePersist(weather)
     SetWeatherTypeNowPersist(weather)
 end)
 
-RegisterNetEvent('snipz_adminmenu:client:setTime', function(timeData)
+RegisterNetEvent('sxAdmin:client:setTime', function(timeData)
     if type(timeData) ~= 'table' then return end
     NetworkOverrideClockTime(tonumber(timeData.hour) or 12, tonumber(timeData.minute) or 0, 0)
 end)
@@ -1847,14 +2414,6 @@ end)
 CreateThread(function()
     while true do
         if menuOpen then
-            if IsControlJustReleased(0, 200)
-                or IsControlJustReleased(0, 322)
-                or IsDisabledControlJustReleased(0, 200)
-                or IsDisabledControlJustReleased(0, 322)
-            then
-                closeMenu()
-            end
-
             if coordLaser then
                 DisableControlAction(0, 21, true)
                 DisableControlAction(0, 22, true)
@@ -1992,13 +2551,13 @@ end)
 
 CreateThread(function()
     while true do
-        if controlMode and controlTargetServerId then
+        if controlMode and controlTargetServerId and not wheelOpen then
             if IsControlJustReleased(0, 200)
                 or IsControlJustReleased(0, 322)
                 or IsDisabledControlJustReleased(0, 200)
                 or IsDisabledControlJustReleased(0, 322)
             then
-                TriggerServerEvent('snipz_adminmenu:server:controlStop')
+                TriggerServerEvent('sxAdmin:server:controlStop')
             end
 
             local rotation = GetGameplayCamRot(2)
@@ -2027,7 +2586,7 @@ CreateThread(function()
             if IsDisabledControlPressed(0, 44) then movement = movement - vector3(0.0, 0.0, speed) end
 
             if GetGameTimer() - lastControlSendAt >= 50 then
-                TriggerServerEvent('snipz_adminmenu:server:controlInput', {
+                TriggerServerEvent('sxAdmin:server:controlInput', {
                     x = movement.x,
                     y = movement.y,
                     z = movement.z,
@@ -2060,10 +2619,10 @@ CreateThread(function()
             applyAdminVisibility(entity)
             DisableControlAction(0, 14, true)
             DisableControlAction(0, 15, true)
-            if IsDisabledControlJustPressed(0, 15) then
+            if not wheelOpen and IsDisabledControlJustPressed(0, 15) then
                 noclipSpeedIndex = math.min(#noclipSpeeds, noclipSpeedIndex + 1)
                 sendModeState()
-            elseif IsDisabledControlJustPressed(0, 14) then
+            elseif not wheelOpen and IsDisabledControlJustPressed(0, 14) then
                 noclipSpeedIndex = math.max(1, noclipSpeedIndex - 1)
                 sendModeState()
             end
@@ -2075,10 +2634,12 @@ CreateThread(function()
 
             disableNoclipControls()
 
-            local cameraForward, cameraRight = updateNoclipCamera(noclipPosition)
-            local direction = noclipDirection(cameraForward, cameraRight)
-            noclipPosition = noclipPosition + (direction * speed)
-            updateNoclipCamera(noclipPosition, false)
+            if not wheelOpen then
+                local cameraForward, cameraRight = updateNoclipCamera(noclipPosition)
+                local direction = noclipDirection(cameraForward, cameraRight)
+                noclipPosition = noclipPosition + (direction * speed)
+                updateNoclipCamera(noclipPosition, false)
+            end
 
             SetEntityCoordsNoOffset(entity, noclipPosition.x, noclipPosition.y, noclipPosition.z, false, false, false)
             SetEntityHeading(entity, normalizeHeading(noclipCameraYaw))
@@ -2094,7 +2655,7 @@ CreateThread(function()
     while true do
         if godmode then
             applyGodmodeState(true)
-            Wait(500)
+            Wait(0)
         else
             Wait(1000)
         end
@@ -2127,19 +2688,16 @@ end)
 
 CreateThread(function()
     while true do
-        if showingBlips then
-            updateBlips()
-            Wait(1000)
-        else
-            Wait(1000)
-        end
+        if showingBlips then updateBlips() end
+        if showingPedBlips then updatePedBlips() end
+        Wait(1000)
     end
 end)
 
 CreateThread(function()
     while true do
         if spectating then
-            if not controlMode and (
+            if not controlMode and not wheelOpen and (
                 IsControlJustReleased(0, 200)
                 or IsControlJustReleased(0, 322)
                 or IsDisabledControlJustReleased(0, 200)
@@ -2165,7 +2723,7 @@ end)
 
 CreateThread(function()
     while true do
-        if menuOpen then
+        if menuOpen and not wheelOpen then
             sendCoordToolState()
             Wait(coordLaser and 100 or 250)
         elseif coordLaser then
@@ -2236,8 +2794,8 @@ end)
 CreateThread(function()
     while true do
         if menuOpen then
-            TriggerServerEvent('snipz_adminmenu:server:requestSnapshot')
-            Wait(math.max(1000, tonumber(Config.RefreshInterval) or 5000))
+            TriggerServerEvent('sxAdmin:server:requestSnapshot')
+            Wait(Config.RefreshInterval or 5000)
         else
             Wait(1000)
         end
@@ -2247,28 +2805,14 @@ end)
 AddEventHandler('onResourceStop', function(resourceName)
     if resourceName ~= GetCurrentResourceName() then return end
 
-    if not Config.Security or Config.Security.CleanupSpawnedVehiclesOnStop ~= false then
-        for _, vehicle in ipairs(spawnedVehicles) do
-            if vehicle ~= 0 and DoesEntityExist(vehicle) then
-                if not NetworkHasControlOfEntity(vehicle) then
-                    NetworkRequestControlOfEntity(vehicle)
-                end
-                SetEntityAsMissionEntity(vehicle, true, true)
-                DeleteVehicle(vehicle)
-                if DoesEntityExist(vehicle) then
-                    DeleteEntity(vehicle)
-                end
-            end
-        end
-    end
-
-    closeMenu(true, true)
+    closeMenu(true)
     coordLaser = false
     sendNui('coordOverlay', {
         active = false
     })
     clearPlayerBlips()
-    if noclip then setNoclipState(false, true) end
+    clearPedBlips()
+    if noclip then setNoclipState(false) end
     if noclipCamera ~= 0 then stopNoclipCamera(0) end
     noclipLandingGodmode = false
     noclipLandingGodmodeStartedAt = 0
@@ -2279,11 +2823,11 @@ AddEventHandler('onResourceStop', function(resourceName)
     if controlMode then
         controlMode = false
         controlTargetServerId = nil
-        TriggerServerEvent('snipz_adminmenu:server:controlStop')
+        TriggerServerEvent('sxAdmin:server:controlStop')
     end
-    if spectating then setSpectate(false, nil, true) end
+    if spectating then setSpectate(false) end
     if controlledByServerId then
-        releaseControlledState(true)
+        releaseControlledState()
     end
     if frozen then releaseFrozenState() end
     if adminCuffed then

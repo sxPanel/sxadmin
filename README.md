@@ -1,124 +1,120 @@
-# Snipz Admin Menu
+# sxAdmin
 
 FiveM Qbox admin menu with ACE permissions, a dark NUI interface, player tools, vehicle tools, item/account tools, moderation, staff duty, blips, weather/time, console allowlisting, bans, warnings, and optional integrations.
 
 ## Install
 
-1. Place this folder in your server resources as `snipz_adminmenu`.
-2. Add `ensure snipz_adminmenu` after `qbx_core`, `oxmysql`, and your permission sync resources in `server.cfg`. If FxPanel moderation logging is enabled, also ensure `monitor` before this resource.
-3. The database table is created automatically on first start. To provision it manually, import `sql/snipz_adminmenu.sql`.
-4. Use the permission bridge defaults or add the optional ACE permissions from `server.cfg.example`.
-5. Use `/adminmenu` or `F10` in game.
-6. Use `/admincar` while driving a vehicle to save it to your character, matching the ps-adminmenu admin car workflow.
+1. Place this folder in your server resources as `sxAdmin`.
+2. Add `ensure sxAdmin` after `qbx_core` and after your permission sync resources in `server.cfg`. If FxPanel moderation logging is enabled, also ensure `monitor` before this resource.
+3. Use the permission bridge defaults or add the optional ACE permissions from `server.cfg.example`.
+4. Use `/am`, `/adminmenu` or `F10` for the admin panel. Use `/sxadmin_wheel` or `F11` for field controls.
+5. With vehicle permission, sit in an unowned vehicle and use `/admincar` to save it to your character.
+
+## Using the menu
+
+- **F10 panel** opens on Players with your own character selected the first time. It remembers the last page you used. Use the top tabs for Self, Vehicles, Server and Logs. More lists the dashboard, map, live view, staff, moderation, chat, spawner, housing and developer tools your rank can access.
+- **Find a player** with `/` and a name, server ID, citizen ID or job. Select a row or use the arrow keys and Enter. Click a column heading to sort the roster. The footer shows the selected player and lets you clear the selection.
+- **Player actions** appear on the right. Open Items & money, Warnings & moderation or Notes & history directly from the player summary. Full profile opens their details. All actions lets you search or filter by category. Changing players clears unfinished notes, moderation and inventory forms.
+- **Search with `Ctrl K`.** Type a name, ID, action or page. Press `Tab` to select the first player match. If you search for an action like `revive` without a selection, choose a player when prompted. A command such as `heal 12` applies to that ID once and leaves your selection unchanged.
+- **Moderate a player.** Open Moderation and choose a player, or use the Moderation tab on their profile. Select an action and supply the reason and any duration. Review the player and details before confirming a kick or ban. The local ban list excludes bans maintained by FxPanel.
+- **Select multiple players.** In Players, click Select multiple and check the names on the right before choosing Heal, Fill food & water or Revive. Stop cancels any requests that have not yet been sent.
+- **Own your current vehicle.** From any seat, use F10 → Vehicles → Own this vehicle or F11 → Vehicles → Own vehicle (`0`). This saves the vehicle you are in to your character with its current plate and upgrades. It ignores the selected player and spawner fields. Already owned vehicles cannot be claimed. You can also pin Own current vehicle in Quick tools.
+- **Use the spawner.** Choose Me or a named recipient. You can change players without leaving the tab. Spawning a vehicle is temporary. Leave the plate blank for a random plate. Give ownership adds a new vehicle to the recipient’s vehicle list.
+- **Quick tools** is available below the tabs on every F10 page. Star up to eight tools to keep them on the bar. Your pins are saved locally. Restore defaults resets the bar. Personal and vehicle tools act on you even when you have someone else selected. Recent lists up to four tools that do not need a player target.
+- **Self** contains personal toggles and nearby tools. Duty is in the header. Dashboard quick tools include actions for your vehicle.
+- **F11 field controls** start with the player in your sights, then the nearest player in range, then yourself. Use `Q` and `E` to cycle, `Tab` to search, or click the name marker. Click an action or press its displayed number. With full access, Inventory is `6`, More is `7`, Heal is `8` and Feed is `9`. My tools also includes Feed and Revive. Vehicles includes Customize, Wash and Max upgrades. Use `F10` to carry the selected player into the panel. Escape backs out of a search, menu or confirmation before closing the controls.
+- **Camera** follows the selected player while Player actions is open if you have Spectate access. Selecting yourself, switching tabs or leaving F11 restores your view. Your character stays in place. The preview only follows players in your routing bucket. If a distant player cannot load, the camera returns to you.
+- **Inventory** opens the selected player's inventory directly with the inventory permission. Select yourself or use Quick tools → My inventory to open your own inventory. For the admin inventory tools, click Items & money on the player summary.
+- **Limited ranks** without menu access keep their permitted `Config.Wheel.Segments` on the original target. They receive no player list or full menu data. Existing `Config.Wheel.Command`, `Keybind`, `MaxDistance` and `NearbyRadius` settings still apply.
+- Open `web/index.html` in a browser to preview the UI with fake data (`?field=1`, `?view=players&tab=moderation`, `?palette=1`).
+
+The Discord bot token is read from the server-only convar `sol_sxadmin_discord_token` (set in `secrets.cfg`), because `config.lua` is downloaded by every client.
 
 ## Permissions
 
 The menu checks permissions server-side through `Config.PermissionBridge`:
 
-- Existing `snipz_adminmenu.*` ACE permissions still work.
+- Existing `sxAdmin.*` ACE permissions still work.
 - txAdmin admins are accepted through the server-side `txAdmin:events:adminAuth` event. By default, authenticated txAdmin admins get full menu access.
-- fxPanel, Badger, and DiscordAcePerms-style setups can be mapped through `Config.PermissionBridge.ExternalAce`, but that bridge is disabled by default so broad `command.*` ACEs do not accidentally unlock the menu.
+- fxPanel, Badger, and DiscordAcePerms-style setups are supported through ACE aliases in `Config.PermissionBridge.ExternalAce`.
 
-Prefer a resource-specific full-access ACE:
+Most servers can use their existing admin ACE:
 
 ```cfg
-add_ace group.admin snipz_adminmenu allow
+add_ace group.admin command allow
 ```
 
-Keep broad command access separate unless another tool needs it:
+Or use a resource-specific full-access ACE:
 
 ```cfg
-# add_ace group.admin command allow
+add_ace group.admin sxAdmin allow
 ```
 
 Scoped ACE access is still available if you want limited staff roles:
 
 ```text
-snipz_adminmenu
-snipz_adminmenu.all
-snipz_adminmenu.menu
-snipz_adminmenu.players
-snipz_adminmenu.spectate
-snipz_adminmenu.teleport
-snipz_adminmenu.revive
-snipz_adminmenu.heal
-snipz_adminmenu.punish
-snipz_adminmenu.kick
-snipz_adminmenu.ban
-snipz_adminmenu.warn
-snipz_adminmenu.freeze
-snipz_adminmenu.kill
-snipz_adminmenu.vehicles
-snipz_adminmenu.items
-snipz_adminmenu.inventory
-snipz_adminmenu.clothing
-snipz_adminmenu.ped
-snipz_adminmenu.accounts
-snipz_adminmenu.jobs
-snipz_adminmenu.bucket
-snipz_adminmenu.server
-snipz_adminmenu.console
-snipz_adminmenu.console.all
-snipz_adminmenu.staff
-snipz_adminmenu.manageAdmins
-snipz_adminmenu.blips
-snipz_adminmenu.destructive
+sxAdmin
+sxAdmin.all
+sxAdmin.menu
+sxAdmin.players
+sxAdmin.spectate
+sxAdmin.teleport
+sxAdmin.revive
+sxAdmin.heal
+sxAdmin.punish
+sxAdmin.kick
+sxAdmin.ban
+sxAdmin.warn
+sxAdmin.freeze
+sxAdmin.kill
+sxAdmin.vehicles
+sxAdmin.items
+sxAdmin.inventory
+sxAdmin.clothing
+sxAdmin.ped
+sxAdmin.accounts
+sxAdmin.jobs
+sxAdmin.bucket
+sxAdmin.server
+sxAdmin.console
+sxAdmin.console.all
+sxAdmin.staff
+sxAdmin.blips
+sxAdmin.destructive
 ```
 
 To keep txAdmin admins limited instead of full access, set `Config.PermissionBridge.TxAdmin.GrantAll = false` and edit `Config.PermissionBridge.TxAdmin.GrantedPermissions`.
 
-To hook an existing Badger/fxPanel ACE object into the menu, enable `Config.PermissionBridge.ExternalAce` and add it to `FullAccess` or `PermissionMap`.
+To hook an existing Badger/fxPanel ACE object into the menu, add it to `Config.PermissionBridge.ExternalAce.FullAccess` or `Config.PermissionBridge.ExternalAce.PermissionMap`.
 
-Leave generic `command.*` entries out of `ExternalAce` unless you intentionally want that broad bridge.
-
-## Branding
-
-- `Config.MenuTitle`: shown in the NUI header (as its first letter when no logo is set) and used as the Discord webhook username.
-- `Config.MenuLogo`: optional image URL for the NUI header. Leave blank to show the title initial.
+If `command` is too broad for your server, remove it from `Config.PermissionBridge.ExternalAce.FullAccess` and use `sxAdmin` or a custom full-access ACE instead.
 
 ## Integrations
 
-Every integration below is resource-gated: if the resource you point it at is
-not running, the menu falls back to its built-in behaviour instead of erroring.
-The shipped defaults target a standard Qbox stack. Edit `config.lua` for your
-server; each option lists common alternatives in a comment.
+Edit `config.lua` for your server:
 
-- `InventoryResource`: defaults to `ox_inventory` (also `qb-inventory`, `qs-inventory`, `codem-inventory`).
-- `FxPanelModeration`: **disabled by default.** Enable to route warn/kick/ban/announce through `exports['monitor']` so they land in FxPanel/txAdmin history. The acting admin must be authenticated in FxPanel with the matching `players.warn`, `players.kick`, `players.ban`, or `announcement` permission.
-- `ClothingEvent`: defaults to `illenium-appearance`, then walks `ClothingFallbackEvents` (`qb-clothing`, `fivem-appearance`, `citgo_appearance`).
-- `FuelResource`: defaults to `LegacyFuel` (also `ox_fuel`, `ps-fuel`, `cdn-fuel`, `lc_fuel`). The native fuel level is always set regardless.
-- `VehicleKeysResource` / `VehicleKeysEvent`: default to `qb-vehiclekeys` (also `Renewed-Vehiclekeys`, `wasabi_carlock`, `MrNewbVehicleKeys`).
-- `MechanicResource`: blank by default. Set the three `MechanicCustomisation*` values to expose the customisation shortcut (example for `jg-mechanic` in `config.lua`).
-- `HealthResetEvent` / `ReviveEvent`: blank by default. Set an event here if you run a medical/injury system that needs its own reset after revive/heal (e.g. Solstice `visn_are:resetHealthBuffer`).
-- `JailResource` / `JailExport` / `JailEvent`: default to `qb-prison` via `police:server:JailPlayer` (also `xt-prison` with export `SetJailTime`, `rcore_prison`).
+- `InventoryResource`: defaults to `ox_inventory`.
+- `FxPanelModeration`: defaults to enabled and calls `exports['monitor']` for warn, kick, ban, and announcements so actions are recorded by FxPanel/txAdmin history. The admin must be authenticated in FxPanel and have the matching `players.warn`, `players.kick`, `players.ban`, or `announcement` permission.
+- `ClothingEvent`: defaults to `citgo_appearance:openEditor`, with illenium as a fallback.
+- `FuelResource`: defaults to `lc_fuel`.
+- `VehicleKeysResource` and `VehicleKeysEvent`: default to `Renewed-Vehiclekeys` and `vehiclekeys:client:SetOwner`.
+- `HealthResetEvent` / `ReviveEvent`: default to the `visn_are:resetHealthBuffer` medical reset after the built-in revive or heal runs.
+- `JailResource` / `JailExport`: default to `xt-prison` and `SetJailTime`, with `JailEvent` / `UnjailEvent` as fallbacks.
 - `Weather.Resource`: defaults to `Renewed-Weathersync` through its `qb-weathersync` compatibility exports.
-- `Console.AllowedCommands`: only these console commands can be executed unless the admin has `snipz_adminmenu.console.all`.
-- `Security.StrictAllowLists`: enabled by default, so items, weapons, vehicles, peds, jobs, gangs, licenses, weather, and money accounts must exist in `config.lua` before the menu will apply them.
+- `Console.AllowedCommands`: only these console commands can be executed unless the admin has `sxAdmin.console.all`.
 - `ChatSuggestions`: controls slash-command autocomplete in the FiveM chat box. This server uses the stock `chat` resource with `qbx_chat_theme`, so suggestions are replayed when either starts. Use `/adminsuggestions` in game to refresh suggestions after a chat/resource restart.
 - `AdminCar.Command` / `AdminCar.Garage`: controls the ps-style current vehicle save command. Leave `Garage = nil` to save it as out, like ps-adminmenu.
 - `PermissionBridge`: maps txAdmin auth and external ACE objects into the menu permissions.
-- `AllowedEvents`: add explicit server/client events for the Events tab. The configured payload is used by default; set `allowClientPayload = true` on an individual event if staff may edit that payload from the NUI.
+- `AllowedEvents`: add explicit server/client events for the Events tab.
 
 ## Stored Data
 
-Bans, warnings, notes, and staff tags are persisted in the server's MySQL
-database through `oxmysql`, in a single table `snipz_adminmenu_storage` (one JSON
-document per store). The table is created automatically on first start.
+The resource stores local JSON files:
 
-If `oxmysql` is not running, the resource falls back to local JSON files
-(`bans.json`, `warnings.json`, `notes.json`, `staff_tags.json`) so it still boots.
-On the first start with a database available, any existing JSON files are imported
-into the table and then archived as `<file>.imported`. All of these files hold
-live player identifiers and are listed in `.gitignore` — never commit them.
+- `bans.json`
+- `warnings.json`
 
-When `FxPanelModeration.Enabled = true`, new bans are handled by FxPanel instead
-of this store; local warnings are still mirrored so the menu can show them in
-player profiles.
-
-To configure Discord avatars and role-based staff tags, fill in
-`Config.Discord.BotToken`, `Config.Discord.GuildId`, and `Config.Discord.RoleTags`
-in `config.lua`. All three are blank by default and Discord lookups stay disabled
-until they are set.
+They are created automatically in the resource folder. When `FxPanelModeration.Enabled = true`, new bans are handled by FxPanel instead of `bans.json`; local warnings are still mirrored so the menu can show them in player profiles.
 
 ## Notes
 

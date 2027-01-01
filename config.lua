@@ -1,39 +1,41 @@
 Config = {}
 
---[[
-    Snipz Admin Menu configuration.
-
-    This file ships with sensible, framework-neutral defaults so the menu works
-    out of the box on a standard Qbox server. Every optional integration is
-    resource-gated: if the resource you point it at is not running, the menu
-    silently falls back to its built-in behaviour instead of erroring.
-
-    Anything that is server specific (Discord IDs, webhooks, branding, paid
-    resource names) is left blank or commented. Fill in what your server uses.
-]]
-
--- Command + keybind used to open the menu. Players can rebind the key in the
--- FiveM settings > Key Bindings menu.
-Config.Command = 'adminmenu'
+-- These were previously set twice; the values below are the ones that were actually in effect.
+Config.Command = 'am'
+Config.MenuAlias = 'adminmenu'
 Config.Keybind = 'F10'
 
--- Standalone noclip toggle. Leave the keybind blank so staff can bind it
--- themselves, or set e.g. 'PAGEUP'.
-Config.NoclipCommand = 'noclip'
-Config.NoclipKeybind = ''
-
--- Coordinate finder / development tool.
+-- Field controls target the player in sight, the nearest player, then yourself.
+-- Segments are available under More and are the only tools for ranks without menu access.
+Config.Wheel = {
+    Command = 'sxadmin_wheel',
+    Keybind = 'F11',
+    MaxDistance = 40.0,   -- aim ray length in metres
+    NearbyRadius = 5.0,   -- fallback: nearest player within this many metres
+    Segments = {
+        'player.heal',
+        'player.feed',
+        'player.revive',
+        'player.goto',
+        'player.bring',
+        'player.spectate'
+    }
+}
 Config.CoordFinderCommand = 'coordfinder'
--- Where the coord finder laser starts from: 'body' or 'camera'.
-Config.CoordFinderLaserOrigin = 'body'
 
--- Shown in the NUI header and used as the Discord webhook username.
-Config.MenuTitle = 'Snipz Admin'
--- Optional logo URL for the NUI header. Leave blank to show the first letter
--- of Config.MenuTitle instead.
-Config.MenuLogo = ''
-
+-- Staff commands that copy your position to the clipboard. Permission is `menu`.
+Config.CoordCopyCommands = {
+    vector3 = 'vec3',
+    vector4 = 'vec4'
+}
+Config.MenuTitle = 'sxAdmin'
 Config.RefreshInterval = 5000
+
+-- Quick chat commands. The ID is optional: with no ID they act on you. Permission is `heal` (ACE or txAdmin bridge).
+Config.QuickCommands = {
+    Heal = 'heal', -- /heal [id]: full health (and clears blood/injuries through solstice_medical)
+    Feed = 'feed'  -- /feed [id]: hunger and thirst to 100
+}
 
 Config.RemoteFeed = {
     Enabled = true,
@@ -46,7 +48,7 @@ Config.RemoteFeed = {
 
 Config.AdminCar = {
     Command = 'admincar',
-    Garage = nil -- nil mirrors ps-adminmenu admincar by saving the current vehicle as "out" instead of garaged.
+    Garage = nil -- nil mirrors ps-adminmenu admincar by saving the current vehicle as out instead of garaged.
 }
 
 Config.ChatSuggestions = {
@@ -59,7 +61,13 @@ Config.ChatSuggestions = {
     Commands = {
         {
             command = Config.Command,
-            help = 'Open the admin menu',
+            help = 'Open the sxAdmin menu',
+            permission = 'menu',
+            showWithoutPermission = true
+        },
+        {
+            command = Config.MenuAlias,
+            help = 'Open the sxAdmin menu',
             permission = 'menu',
             showWithoutPermission = true
         },
@@ -70,10 +78,14 @@ Config.ChatSuggestions = {
             showWithoutPermission = true
         },
         {
-            command = Config.NoclipCommand,
-            help = 'Toggle admin noclip',
-            permission = 'players',
-            showWithoutPermission = true
+            command = Config.CoordCopyCommands.vector3,
+            help = 'Copy your position as a vector3',
+            permission = 'menu'
+        },
+        {
+            command = Config.CoordCopyCommands.vector4,
+            help = 'Copy your position and heading as a vector4',
+            permission = 'menu'
         },
         {
             command = Config.AdminCar.Command,
@@ -83,31 +95,31 @@ Config.ChatSuggestions = {
         },
         {
             command = 'adminsuggestions',
-            help = 'Refresh admin chat autocomplete',
+            help = 'Refresh sxAdmin chat autocomplete',
             showWithoutPermission = true
         },
         {
             command = 'revive',
-            help = 'Revive a player',
+            help = 'Revive yourself, or a player by ID',
             permission = 'revive',
             params = {
-                { name = 'id', help = 'Player server ID' }
+                { name = 'id', help = 'Player server ID (optional, defaults to you)' }
             }
         },
         {
-            command = 'bring',
-            help = 'Bring a player to you',
-            permission = 'teleport',
+            command = Config.QuickCommands.Heal,
+            help = 'Heal yourself, or a player by ID',
+            permission = 'heal',
             params = {
-                { name = 'id', help = 'Player server ID' }
+                { name = 'id', help = 'Player server ID (optional, defaults to you)' }
             }
         },
         {
-            command = 'goto',
-            help = 'Teleport to a player',
-            permission = 'teleport',
+            command = Config.QuickCommands.Feed,
+            help = 'Fill food and water for yourself, or a player by ID',
+            permission = 'heal',
             params = {
-                { name = 'id', help = 'Player server ID' }
+                { name = 'id', help = 'Player server ID (optional, defaults to you)' }
             }
         },
         {
@@ -144,7 +156,7 @@ Config.ChatSuggestions = {
 }
 
 Config.Ace = {
-    Root = 'snipz_adminmenu',
+    Root = 'sxAdmin',
     DenyMessage = 'You do not have access to the admin menu.'
 }
 
@@ -178,14 +190,15 @@ Config.PermissionBridge = {
             'console',
             'staff',
             'manageAdmins',
-            'blips'
+            'blips',
+            'housing'
         }
     },
     ExternalAce = {
         -- Disabled: this maps menu permissions onto generic `command.*` aces.
         -- Since `add_ace group.admin command allow` grants every `command.*` via
         -- inheritance, leaving this on hands full menu access to every admin and
-        -- bypasses the granular snipz_adminmenu.* ACE checks. Re-enable only if you
+        -- bypasses the granular sxAdmin.* ACE checks. Re-enable only if you
         -- actually bridge to fxpanel/Badger and understand the command.* leak.
         Enabled = false,
         FullAccess = {
@@ -258,28 +271,15 @@ Config.PermissionBridge = {
 
 Config.Security = {
     ActionCooldown = 650,
-    SnapshotCooldown = 1000,
-    ControlInputCooldown = 45,
-    StrictAllowLists = true,
-    AllowCustomEventPayloads = false,
-    MaxPayloadDepth = 4,
-    MaxPayloadKeys = 50,
-    MaxTextLength = 900,
-    MaxItemAmount = 1000,
-    MaxWeaponAmmo = 5000,
-    MaxMoneyAmount = 10000000,
-    MaxBanMinutes = 5256000,
-    MaxTeleportCoordinate = 12000.0,
-    MinTeleportZ = -1000.0,
-    MaxTeleportZ = 3000.0,
-    CleanupSpawnedVehiclesOnStop = true,
-    AllowedMoneyAccounts = { 'cash', 'bank', 'crypto', 'black_money' },
     BanFile = 'bans.json',
     WarningsFile = 'warnings.json',
     NotesFile = 'notes.json',
     StaffTagsFile = 'staff_tags.json',
+    IdentitiesFile = 'identities.json',   -- personal data: keep out of git
+    TrackHardwareTokens = true,           -- FiveM hardware tokens link accounts that share a PC
+    BanHardwareTokens = false,            -- true = refuse connections whose hardware token matches a ban
+    AlertBanMatches = true,               -- warn online staff when a joining player shares a token with a ban
     LogToConsole = true,
-    -- Optional Discord webhook for the full admin action audit log. Leave blank to disable.
     Webhook = ''
 }
 
@@ -298,11 +298,9 @@ Config.StaffTags = {
 }
 
 Config.AdminChat = {
-    -- Optional Discord webhook that mirrors the staff admin chat. Leave blank to disable.
-    Webhook = '',
-    Username = 'Admin Chat',
-    -- Optional avatar URL for the webhook messages.
-    AvatarUrl = '',
+    Webhook = GetConvar('sol_webhook_sxadmin', ''),
+    Username = 'sxAdmin Chat',
+    AvatarUrl = '', -- optional webhook avatar image URL
     MaxHistory = 50,
     Templates = {
         'Please keep chat respectful.',
@@ -313,74 +311,41 @@ Config.AdminChat = {
 }
 
 Config.Discord = {
-    -- Optional. A Discord bot token unlocks avatar thumbnails and role-based
-    -- staff tags in the menu. Leave blank to disable all Discord lookups.
-    BotToken = '',
+    BotToken = '', -- set sol_sxadmin_discord_token in secrets.cfg (config.lua is sent to every client),
     AvatarSize = 128,
     AvatarCacheSeconds = 3600,
-    -- Your Discord server (guild) ID. Only required if you use RoleTags below.
-    GuildId = '',
+    GuildId = '', -- your Discord server ID (leave empty to disable role tags)
     RoleTagCacheSeconds = 300,
     RoleTagDebug = false,
-    -- Map Discord role IDs to staff tags. The profile shows every matching role;
-    -- the side player list uses the first/highest match. Example:
-    -- RoleTags = {
-    --     { roleId = '000000000000000000', label = 'Management', color = '#a000ff' },
-    --     { roleId = '000000000000000000', label = 'Staff',      color = '#ad1457' },
-    --     { roleId = '000000000000000000', label = 'Trial Staff', color = '#ff51c2' },
-    -- }
-    RoleTags = {}
+    RoleTags = {
+        -- Profile shows all matching roles. The side player list uses the first/highest match.
+        -- Example: { roleId = '000000000000000000', label = 'Staff', color = '#ad1457' },
+    }
 }
 
 Config.Integrations = {
-    -- FxPanel / txAdmin moderation history. When enabled, warn/kick/ban/announce
-    -- are routed through the `monitor` resource so they appear in txAdmin history.
-    -- The acting admin must be authenticated in FxPanel with the matching
-    -- players.warn / players.kick / players.ban / announcement permission.
-    -- Disabled by default so the menu works without FxPanel configured.
     FxPanelModeration = {
-        Enabled = false,
+        Enabled = true,
         Resource = 'monitor',
         CheckPermissions = true
     },
-
-    -- Inventory resource for item lists and give/remove/clear item actions.
-    -- Common: 'ox_inventory', 'qb-inventory', 'qs-inventory', 'codem-inventory', 'origen_inventory'.
     InventoryResource = 'ox_inventory',
-
-    -- Clothing / appearance editor. The menu fires ClothingEvent if its resource
-    -- is running, otherwise it walks ClothingFallbackEvents in order.
-    -- Common: 'illenium-appearance', 'fivem-appearance', 'qb-clothing', 'citgo_appearance'.
-    ClothingEvent = 'illenium-appearance:client:openClothingShopMenu',
+    -- When this resource is started its free editor export is used for clothing/barber/tattoo
+    -- (the qbx_appearance shop events charge the player). The events below are only fallbacks.
+    AppearanceResource = 'qbx_appearance',
+    ClothingEvent = 'qbx_appearance:client:openFull',
     ClothingFallbackEvents = {
-        'qb-clothing:client:openMenu',
-        'fivem-appearance:client:openClothes',
-        'citgo_appearance:openEditor'
+        'illenium-appearance:client:openClothingShopMenu'
     },
-    BarberEvent = 'illenium-appearance:client:openBarberShopMenu',
-    TattooEvent = 'illenium-appearance:client:openTattooShop',
-
-    -- Fuel resource for the refuel action. The native fuel level is always set;
-    -- this just keeps a fuel script in sync if one is running.
-    -- Common: 'LegacyFuel', 'ox_fuel', 'ps-fuel', 'cdn-fuel', 'lc_fuel'.
-    FuelResource = 'LegacyFuel',
-
-    -- Optional mechanic resource for the "open customisation" shortcut.
-    -- Leave blank to hide it. Example (jg-mechanic):
-    --   MechanicResource = 'jg-mechanic',
-    --   MechanicCustomisationEvent = 'jg-mechanic:client:open-customisation-menu',
-    --   MechanicCustomisationId = 'bennys',
-    --   MechanicCustomisationLabel = "Benny's",
-    MechanicResource = '',
-    MechanicCustomisationEvent = '',
-    MechanicCustomisationId = '',
-    MechanicCustomisationLabel = '',
-
-    -- Vehicle keys granted after spawning / admin-car / give-keys actions.
-    -- The menu tries exports[VehicleKeysResource]:addKey(plate) first, then the event.
-    -- Common: 'qb-vehiclekeys', 'Renewed-Vehiclekeys', 'wasabi_carlock', 'MrNewbVehicleKeys', 'cd_garage'.
-    VehicleKeysResource = 'qb-vehiclekeys',
-    VehicleKeysEvent = 'qb-vehiclekeys:client:AddKeys',
+    BarberEvent = 'qbx_appearance:client:openBarber',
+    TattooEvent = 'qbx_appearance:client:openTattoo',
+    FuelResource = 'lc_fuel',
+    MechanicResource = 'jg-mechanic',
+    MechanicCustomisationEvent = 'jg-mechanic:client:open-customisation-menu',
+    MechanicCustomisationId = 'bennys',
+    MechanicCustomisationLabel = 'Benny\'s',
+    VehicleKeysResource = 'Renewed-Vehiclekeys',
+    VehicleKeysEvent = 'vehiclekeys:client:SetOwner',
     VehicleKeyItems = {
         'vehiclekey',
         'vehiclekeys',
@@ -392,23 +357,13 @@ Config.Integrations = {
         'carkeys',
         'keys'
     },
-
-    -- Optional event fired after the built-in revive/heal, for medical/injury
-    -- systems that need their own reset. Leave blank unless you run one.
-    -- Example (Solstice): 'visn_are:resetHealthBuffer'.
-    HealthResetEvent = '',
+    HealthResetEvent = '', -- solstice_medical is reset on the server instead (see resetHealthBuffer in server/main.lua)
     ReviveEvent = '',
-
-    -- Jail system. The menu calls exports[JailResource][JailExport](...) if both
-    -- are set, otherwise it triggers JailEvent / UnjailEvent.
-    -- Common: 'qb-prison' (event 'police:server:JailPlayer'),
-    --         'xt-prison'  (export 'SetJailTime'),
-    --         'rcore_prison'.
-    JailResource = 'qb-prison',
-    JailExport = '',
+    JailResource = 'jam_prison',
+    JailExport = 'SetJailTime',
     JailEvent = 'police:server:JailPlayer',
     JailEventType = 'server',
-    UnjailEvent = 'police:client:UnjailPerson',
+    UnjailEvent = '', -- releasing goes through JailExport with 0
     UnjailEventType = 'client'
 }
 
@@ -495,6 +450,7 @@ Config.Permissions = {
     staff = 'staff',
     manageAdmins = 'manageAdmins',
     blips = 'blips',
+    housing = 'housing',
     destructive = 'destructive'
 }
 
@@ -504,7 +460,7 @@ Config.Items = {
     { name = 'phone', label = 'Phone' },
     { name = 'radio', label = 'Radio' },
     { name = 'lockpick', label = 'Lockpick' },
-    { name = 'repairkit', label = 'Repair Kit' },
+    { name = 'repair_kit', label = 'Repair Kit' },
     { name = 'armor', label = 'Armor' },
     { name = 'bandage', label = 'Bandage' }
 }
@@ -565,15 +521,15 @@ Config.TeleportPresets = {
     { name = 'jail', label = 'Bolingbroke', coords = { x = 1845.9, y = 2585.8, z = 45.7, h = 270.0 } }
 }
 
+-- Must match the stats in prompt_anim_core (config/server.lua -> defaultStats).
 Config.GymStats = {
     Min = 0,
     Max = 100,
     Stats = {
         { name = 'strength', label = 'Strength' },
         { name = 'stamina', label = 'Stamina' },
-        { name = 'shooting', label = 'Shooting' },
-        { name = 'driving', label = 'Driving' },
-        { name = 'lung_capacity', label = 'Lung Capacity' }
+        { name = 'speed', label = 'Speed' },
+        { name = 'combat', label = 'Combat' }
     }
 }
 

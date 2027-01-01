@@ -1,5 +1,6 @@
 # Runtime data written by the resource. These hold live player identifiers,
 # bans, warnings and notes and should never be committed to a public repo.
+identities.json
 bans.json
 warnings.json
 notes.json

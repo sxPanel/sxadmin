@@ -4,12 +4,13 @@ lua54 'yes'
 
 author 'Snipz'
 description 'Qbox admin menu with ACE permissions and NUI controls'
-version '1.0.0'
+version '2.0.0'
 
 ui_page 'web/index.html'
 
 shared_scripts {
     '@ox_lib/init.lua',
+    '@snipz_lib/shared/init.lua',
     'config.lua'
 }
 
@@ -18,14 +19,22 @@ client_scripts {
 }
 
 server_scripts {
-    '@oxmysql/lib/MySQL.lua',
     'server/main.lua'
 }
 
 files {
+    'client/catalog.lua',
+    'client/field_camera.lua',
     'web/index.html',
     'web/style.css',
+    'web/players.css',
+    'web/field.css',
     'web/app.js',
+    'web/players.js',
+    'web/field.js',
+    'web/assets/fonts/*.woff2',
+    'web/assets/fonts/*.txt',
+    'web/housing.js',
     'web/map.jpg',
     'web/map.png',
     'web/assets/map.jpg',
@@ -36,5 +45,5 @@ files {
 dependencies {
     'ox_lib',
     'qbx_core',
-    'oxmysql'
+    'snipz_lib'
 }

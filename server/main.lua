@@ -1,10 +1,11 @@
 local RESOURCE = GetCurrentResourceName()
+local getAddons = require 'server.addons'
 
 local bans = {}
 local warnings = {}
 local notes = {}
+local identities = {}
 local staffTags = {}
-local storageReady = false
 local duty = {}
 local actionLogs = {}
 local chatLogs = {}
@@ -12,11 +13,11 @@ local adminChatLogs = {}
 local serverConsoleLogs = {}
 local lastAction = {}
 local lastRemoteFeedRequest = {}
-local lastSnapshotRequest = {}
-local lastControlInput = {}
 local controlSessions = {}
 local returnCoords = {}
 local chatMuted = {}
+local voiceMuted = {}
+local frozen = {}
 local escortSessions = {}
 local txAdminAdmins = {}
 local discordAvatarCache = {}
@@ -24,6 +25,13 @@ local discordRoleTagCache = {}
 local currentWeather = 'CLEAR'
 local currentTime = { hour = 12, minute = 0 }
 local ownedVehicleMapCache = { expiresAt = 0, vehicles = {} }
+
+-- config.lua is a shared script (clients download it), so the bot token is read from a server-only convar.
+local function discordBotToken()
+    local token = GetConvar('sol_sxadmin_discord_token', '')
+    if token == '' then token = (Config.Discord or {}).BotToken or '' end
+    return token
+end
 
 local actionPermissions = {
     ['duty.toggle'] = 'staff',
@@ -60,6 +68,14 @@ local actionPermissions = {
     ['player.explode'] = 'punish',
     ['player.burn'] = 'punish',
     ['player.ragdoll'] = 'punish',
+    ['player.launch'] = 'punish',
+    ['player.drunk'] = 'punish',
+    ['player.dance'] = 'punish',
+    ['player.flashbang'] = 'punish',
+    ['player.popTires'] = 'punish',
+    ['player.killEngine'] = 'punish',
+    ['server.bringAll'] = 'teleport',
+    ['self.clearArea'] = 'vehicles',
     ['player.spectate'] = 'spectate',
     ['player.spectateStop'] = 'spectate',
     ['player.control'] = 'spectate',
@@ -82,6 +98,9 @@ local actionPermissions = {
     ['player.setBucket'] = 'bucket',
     ['player.setJob'] = 'jobs',
     ['player.setGang'] = 'jobs',
+    ['player.editIdentity'] = 'staff',
+    ['player.setNeeds'] = 'heal',
+    ['player.logout'] = 'kick',
     ['player.setDuty'] = 'jobs',
     ['player.setLicense'] = 'jobs',
     ['player.setGymStats'] = 'staff',
@@ -112,9 +131,18 @@ local actionPermissions = {
     ['self.godmode'] = 'players',
     ['self.invisible'] = 'players',
     ['self.blips'] = 'blips',
+    ['self.pedBlips'] = 'blips',
+    ['self.lockpick'] = 'vehicles',
+    ['self.door'] = 'players',
+    ['door.set'] = 'players',
+    ['self.waypoint'] = 'teleport',
+    ['self.deleteGun'] = 'vehicles',
+    ['self.superJump'] = 'players',
+    ['self.fastRun'] = 'players',
     ['server.weather'] = 'server',
     ['server.time'] = 'server',
     ['server.blackout'] = 'server',
+    ['server.weatherControl'] = 'server',
     ['server.reviveAll'] = 'revive',
     ['console.execute'] = 'console',
     ['event.trigger'] = 'server'
@@ -136,7 +164,7 @@ local rateLimitExemptActions = {
 }
 
 local function resourceStarted(resourceName)
-    return type(resourceName) == 'string' and resourceName ~= '' and GetResourceState(resourceName) == 'started'
+    return resourceName and resourceName ~= '' and GetResourceState(resourceName) == 'started'
 end
 
 local function qbxStarted()
@@ -169,145 +197,13 @@ local function saveJsonFile(fileName, data)
     SaveResourceFile(RESOURCE, fileName, json.encode(data), -1)
 end
 
---[[
-    Persistence layer.
-
-    Bans, warnings, notes and staff tags are stored in the server's MySQL
-    database through oxmysql (one JSON row per store in `snipz_adminmenu_storage`)
-    so the data survives resource re-downloads and is backed up with the DB.
-
-    If oxmysql is not available the resource transparently falls back to the
-    legacy local JSON files so it still boots. Existing JSON files are imported
-    into the database once, then archived as `<file>.imported`.
-]]
-local STORAGE_TABLE = 'snipz_adminmenu_storage'
-
-local STORAGE_FILES = {
-    bans = Config.Security.BanFile,
-    warnings = Config.Security.WarningsFile,
-    notes = Config.Security.NotesFile,
-    staffTags = Config.Security.StaffTagsFile
-}
-
-local function mysqlAvailable()
-    return type(MySQL) == 'table' and type(MySQL.query) == 'table' and type(MySQL.query.await) == 'function'
-end
-
-local function storeTable(name)
-    if name == 'bans' then return bans end
-    if name == 'warnings' then return warnings end
-    if name == 'notes' then return notes end
-    if name == 'staffTags' then return staffTags end
-    return nil
-end
-
--- Write one store back to its persistent home (database row, or JSON file fallback).
-local function persistStore(name, awaitWrite)
-    local data = storeTable(name)
-    if data == nil then return end
-
-    if storageReady then
-        local query = ('INSERT INTO %s (store, data, updated_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE data = VALUES(data), updated_at = VALUES(updated_at)'):format(STORAGE_TABLE)
-        local params = { name, json.encode(data), os.time() }
-
-        if awaitWrite then
-            MySQL.prepare.await(query, params)
-        else
-            MySQL.prepare(query, params)
-        end
-        return
-    end
-
-    local fileName = STORAGE_FILES[name]
-    if fileName then saveJsonFile(fileName, data) end
-end
-
-local function ensureStorageSchema()
-    if not mysqlAvailable() then return false end
-
-    local ok, err = pcall(function()
-        MySQL.query.await(([[
-            CREATE TABLE IF NOT EXISTS %s (
-                `store` VARCHAR(32) NOT NULL,
-                `data` LONGTEXT NOT NULL,
-                `updated_at` INT UNSIGNED NOT NULL DEFAULT 0,
-                PRIMARY KEY (`store`)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-        ]]):format(STORAGE_TABLE))
-    end)
-
-    if not ok then
-        print(('[%s] Could not prepare the storage table, using JSON files instead: %s'):format(RESOURCE, err))
-        return false
-    end
-
-    return true
-end
-
-local function loadStoresFromDatabase()
-    local rows = MySQL.query.await(('SELECT store, data FROM %s'):format(STORAGE_TABLE)) or {}
-    local byStore = {}
-
-    for _, row in ipairs(rows) do
-        local decodeOk, decoded = pcall(json.decode, row.data)
-        byStore[row.store] = (decodeOk and type(decoded) == 'table') and decoded or {}
-    end
-
-    bans = byStore.bans or {}
-    warnings = byStore.warnings or {}
-    notes = byStore.notes or {}
-    staffTags = byStore.staffTags or {}
-end
-
-local function archiveLegacyFile(fileName)
-    if not fileName then return end
-
-    local raw = LoadResourceFile(RESOURCE, fileName)
-    if not raw or raw == '' or raw == '{}' then return end
-
-    SaveResourceFile(RESOURCE, ('%s.imported'):format(fileName), raw, -1)
-    SaveResourceFile(RESOURCE, fileName, '{}', -1)
-end
-
--- One-time import of any pre-existing JSON files into the database.
-local function migrateLegacyJsonStores()
-    for _, name in ipairs({ 'bans', 'warnings', 'notes', 'staffTags' }) do
-        if not next(storeTable(name) or {}) then
-            local legacy = loadJsonFile(STORAGE_FILES[name], nil)
-            if type(legacy) == 'table' and next(legacy) then
-                if name == 'bans' then
-                    bans = legacy
-                elseif name == 'warnings' then
-                    warnings = legacy
-                elseif name == 'notes' then
-                    notes = legacy
-                else
-                    staffTags = legacy
-                end
-
-                persistStore(name, true)
-                archiveLegacyFile(STORAGE_FILES[name])
-                print(('[%s] Imported %s into the database.'):format(RESOURCE, STORAGE_FILES[name]))
-            end
-        end
-    end
-end
-
 local function now()
     return os.time()
 end
 
-local function round(value, places)
-    local mult = 10 ^ (places or 0)
-    return math.floor((tonumber(value) or 0) * mult + 0.5) / mult
-end
+local round = Snipz.round
 
-local function clamp(value, min, max)
-    value = tonumber(value) or min
-    if value < min then return min end
-    if value > max then return max end
-    return value
-end
+local clamp = Snipz.clamp
 
 local function cleanText(value, maxLength)
     value = tostring(value or '')
@@ -356,136 +252,10 @@ local function normalizeCaptureCallback(first, second)
     return errorMessage, imageData
 end
 
-local function trim(value)
-    return tostring(value or ''):gsub('^%s*(.-)%s*$', '%1')
-end
+local trim = Snipz.trim
 
 local function normalizedPlate(value)
     return trim(value):upper()
-end
-
-local listContains
-
-local function normalizedModel(value)
-    return trim(cleanText(value, 80)):lower()
-end
-
-local function securityValue(key, fallback)
-    local security = Config.Security or {}
-    if security[key] == nil then return fallback end
-    return security[key]
-end
-
-local function strictAllowLists()
-    return securityValue('StrictAllowLists', true) ~= false
-end
-
-local function configuredEntry(list, value, fields)
-    local wanted = trim(cleanText(value, 100)):lower()
-    if wanted == '' or type(list) ~= 'table' then return nil end
-
-    for _, entry in ipairs(list) do
-        if type(entry) == 'string' and entry:lower() == wanted then
-            return { value = entry }
-        elseif type(entry) == 'table' then
-            for _, field in ipairs(fields or {}) do
-                if trim(cleanText(entry[field], 100)):lower() == wanted then
-                    return entry
-                end
-            end
-        end
-    end
-
-    return nil
-end
-
-local function configuredValueOrError(list, value, fields, canonicalField, label)
-    local cleaned = cleanText(value, 80)
-    if cleaned == '' then return nil, ('%s is required.'):format(label) end
-    if not strictAllowLists() or type(list) ~= 'table' or #list == 0 then
-        return cleaned
-    end
-
-    local entry = configuredEntry(list, cleaned, fields)
-    if not entry then
-        return nil, ('%s is not configured.'):format(label)
-    end
-
-    return cleanText(entry[canonicalField] or entry.value or cleaned, 80), nil, entry
-end
-
-local function gradeAllowed(entry, grade)
-    if not strictAllowLists() or type(entry) ~= 'table' or type(entry.grades) ~= 'table' or #entry.grades == 0 then
-        return true
-    end
-
-    for _, value in ipairs(entry.grades) do
-        local allowedGrade = type(value) == 'table' and (value.grade or value.level or value.value) or value
-        if tonumber(allowedGrade) == tonumber(grade) then
-            return true
-        end
-    end
-
-    return false
-end
-
-local function moneyAccountAllowed(account)
-    account = cleanText(account, 40)
-    local allowed = securityValue('AllowedMoneyAccounts', { 'cash', 'bank', 'crypto', 'black_money' })
-    if type(allowed) ~= 'table' or #allowed == 0 then return account ~= '' end
-    return listContains(allowed, account)
-end
-
-local function weatherAllowed(weather)
-    if not strictAllowLists() then return true end
-    local presets = (Config.Weather or {}).Presets
-    if type(presets) ~= 'table' or #presets == 0 then return true end
-    return listContains(presets, weather)
-end
-
-local function safePayload(value, depth)
-    depth = depth or 0
-    local maxDepth = tonumber(securityValue('MaxPayloadDepth', 4)) or 4
-    local valueType = type(value)
-
-    if valueType == 'string' then
-        return cleanText(value, tonumber(securityValue('MaxTextLength', 900)) or 900)
-    end
-
-    if valueType == 'number' then
-        if value ~= value or value == math.huge or value == -math.huge then return 0 end
-        return value
-    end
-
-    if valueType == 'boolean' or value == nil then
-        return value
-    end
-
-    if valueType ~= 'table' or depth >= maxDepth then
-        return nil
-    end
-
-    local output = {}
-    local count = 0
-    local maxKeys = tonumber(securityValue('MaxPayloadKeys', 50)) or 50
-
-    for key, child in pairs(value) do
-        count = count + 1
-        if count > maxKeys then break end
-
-        local safeKey
-        if type(key) == 'number' then
-            safeKey = key
-        elseif type(key) == 'string' then
-            safeKey = cleanText(key, 80)
-        end
-
-        if safeKey ~= nil and safeKey ~= '' then
-            output[safeKey] = safePayload(child, depth + 1)
-        end
-    end
-
-    return output
 end
 
 local function aceObject(permission)
@@ -496,7 +266,7 @@ local function aceObject(permission)
     return ('%s.%s'):format(Config.Ace.Root, permission)
 end
 
-listContains = function(list, value)
+local function listContains(list, value)
     if type(list) ~= 'table' then return false end
     if list[value] == true then return true end
 
@@ -773,14 +543,14 @@ local function notify(source, message, notifyType)
         return
     end
 
-    TriggerClientEvent('snipz_adminmenu:client:toast', source, {
+    TriggerClientEvent('sxAdmin:client:toast', source, {
         message = message,
         type = notifyType
     })
 end
 
 local function sendResult(source, ok, message, resultType)
-    TriggerClientEvent('snipz_adminmenu:client:actionResult', source, {
+    TriggerClientEvent('sxAdmin:client:actionResult', source, {
         ok = ok == true,
         message = message or (ok and 'Action completed.' or 'Action failed.'),
         type = resultType or (ok and 'success' or 'error')
@@ -810,6 +580,8 @@ local function logConsole(level, message, source)
 
     pushLimited(serverConsoleLogs, entry, consoleConfig.MaxConsoleHistory or 120)
 end
+
+local writeLog = lib.require('Ox.Logger')
 
 local function sendWebhook(entry)
     if not Config.Security.Webhook or Config.Security.Webhook == '' then return end
@@ -876,6 +648,11 @@ local function logAction(source, action, target, detail)
         logConsole('audit', line, RESOURCE)
     end
 
+    writeLog('info', ('%s -> %s (%s) %s'):format(entry.actor, action, entry.target, entry.detail), {
+        event = 'adminMenu',
+        player = tonumber(source) and source > 0 and source or nil,
+        action = action,
+    })
     sendWebhook(entry)
 end
 
@@ -896,6 +673,166 @@ local function primaryIdentifier(source)
     return ids.license or ids.license2 or ids.fivem or ids.steam or ids.discord or ('source:%s'):format(source)
 end
 
+-- ---------------------------------------------------------------------------
+-- Identity history: names, linkable identifiers and hardware tokens per account.
+-- Accounts that share a Discord, Steam, licence or hardware token are "linked".
+-- IP addresses are never stored here.
+-- ---------------------------------------------------------------------------
+
+local LINK_KEYS = { license = true, license2 = true, steam = true, discord = true, fivem = true, xbl = true, live = true }
+
+local function keySet(list)
+    local set = {}
+    for _, key in ipairs(list or {}) do set[key] = true end
+    return set
+end
+
+local function linkableIdentifiers(list)
+    local out = {}
+    for _, identifier in ipairs(list or {}) do
+        local kind = identifier:match('^([^:]+):')
+        if kind and LINK_KEYS[kind] then out[#out + 1] = identifier end
+    end
+    return out
+end
+
+local function tokenList(source)
+    local tokens = {}
+    if not Config.Security.TrackHardwareTokens then return tokens end
+    for i = 0, (GetNumPlayerTokens(source) or 0) - 1 do
+        local token = GetPlayerToken(source, i)
+        if token and token ~= '' then tokens[#tokens + 1] = token end
+    end
+    return tokens
+end
+
+local function tokenKeys(tokens)
+    local keys = {}
+    for _, token in ipairs(tokens or {}) do keys[#keys + 1] = 'token:' .. token end
+    return keys
+end
+
+local function sameAccountKeys(source)
+    local keys = linkableIdentifiers(GetPlayerIdentifiers(source))
+    for _, key in ipairs(tokenKeys(tokenList(source))) do keys[#keys + 1] = key end
+    return keys
+end
+
+local function recordKeys(record)
+    local keys = {}
+    for _, identifier in ipairs(record.identifiers or {}) do keys[#keys + 1] = identifier end
+    for _, key in ipairs(tokenKeys(record.tokens)) do keys[#keys + 1] = key end
+    return keys
+end
+
+local function recordIdentity(source)
+    local primary = primaryIdentifier(source)
+    local name = cleanText(GetPlayerName(source) or 'Unknown', 64)
+    local record = identities[primary] or { firstSeen = now(), names = {} }
+
+    record.names = record.names or {}
+    if record.names[1] ~= name then
+        for i = #record.names, 1, -1 do
+            if record.names[i] == name then table.remove(record.names, i) end
+        end
+        table.insert(record.names, 1, name)
+        while #record.names > 8 do table.remove(record.names) end
+    end
+
+    record.name = name
+    record.lastSeen = now()
+    record.identifiers = linkableIdentifiers(GetPlayerIdentifiers(source))
+    record.tokens = tokenList(source)
+    identities[primary] = record
+    saveJsonFile(Config.Security.IdentitiesFile, identities)
+end
+
+-- Returns the ban whose identifiers or linked keys match. Expired bans are ignored.
+local function banMatch(keys)
+    local currentTime = now()
+    local set = keySet(keys)
+    for banId, ban in pairs(bans) do
+        if not (ban.expires and ban.expires ~= 0 and ban.expires <= currentTime) then
+            for key in pairs(set) do
+                if (ban.identifiers and ban.identifiers[key]) or (ban.linkKeys and ban.linkKeys[key]) then
+                    return banId, ban
+                end
+            end
+        end
+    end
+    return nil, nil
+end
+
+-- Account ban checks on connect. Returns banId only when the connection must be refused.
+-- The third value says how a match was found: 'account' or 'hardware' (hardware is alert-only
+-- unless Config.Security.BanHardwareTokens is on).
+local function connectionBan(source)
+    local banId, ban = banMatch(GetPlayerIdentifiers(source))
+    if banId then return banId, ban, 'account' end
+
+    banId, ban = banMatch(tokenKeys(tokenList(source)))
+    if banId then
+        if Config.Security.BanHardwareTokens then return banId, ban, 'hardware' end
+        return nil, ban, 'hardware'
+    end
+
+    return nil, nil, nil
+end
+
+local function accountSummary(target)
+    local primary = primaryIdentifier(target)
+    local record = identities[primary] or {}
+    local set = keySet(sameAccountKeys(target))
+    local linked = {}
+
+    for key, other in pairs(identities) do
+        if key ~= primary then
+            local via = nil
+            for _, identifier in ipairs(other.identifiers or {}) do
+                if set[identifier] then
+                    via = identifier:match('^([^:]+):')
+                    break
+                end
+            end
+            if not via then
+                for _, token in ipairs(other.tokens or {}) do
+                    if set['token:' .. token] then
+                        via = 'hardware'
+                        break
+                    end
+                end
+            end
+            if via then
+                local banId = banMatch(recordKeys(other))
+                linked[#linked + 1] = {
+                    name = other.name or 'Unknown',
+                    lastSeen = other.lastSeen or 0,
+                    via = via,
+                    banned = banId ~= nil
+                }
+            end
+        end
+    end
+
+    table.sort(linked, function(a, b) return a.lastSeen > b.lastSeen end)
+    local bannedLinks = 0
+    for _, entry in ipairs(linked) do
+        if entry.banned then bannedLinks = bannedLinks + 1 end
+    end
+
+    local shown = {}
+    for i = 1, math.min(#linked, 12) do shown[i] = linked[i] end
+
+    return {
+        firstSeen = record.firstSeen,
+        lastSeen = record.lastSeen,
+        names = record.names or {},
+        linked = shown,
+        linkedTotal = #linked,
+        bannedLinks = bannedLinks
+    }
+end
+
 local function discordUserId(discordIdentifier)
     if type(discordIdentifier) ~= 'string' then return nil end
     return discordIdentifier:match('discord:(%d+)')
@@ -903,7 +840,7 @@ end
 
 local function discordAvatarUrl(discordIdentifier)
     local discord = Config.Discord or {}
-    local token = discord.BotToken
+    local token = discordBotToken()
     local userId = discordUserId(discordIdentifier)
     if not userId or not token or token == '' then return nil end
 
@@ -986,7 +923,7 @@ end
 
 local function discordRoleTags(discordIdentifier)
     local discord = Config.Discord or {}
-    local token = discord.BotToken
+    local token = discordBotToken()
     local guildId = cleanText(discord.GuildId, 32)
     local userId = discordUserId(discordIdentifier)
     if not userId or not token or token == '' or guildId == '' or type(discord.RoleTags) ~= 'table' or #discord.RoleTags == 0 then
@@ -1128,7 +1065,7 @@ end
 
 local function getCoords(source)
     local ped = GetPlayerPed(source)
-    if not ped or ped == 0 or not DoesEntityExist(ped) then
+    if not ped or ped == 0 then
         return nil
     end
 
@@ -1143,7 +1080,7 @@ end
 
 local function getPlayerHealth(source)
     local ped = GetPlayerPed(source)
-    if not ped or ped == 0 or not DoesEntityExist(ped) then
+    if not ped or ped == 0 then
         return { health = 0, armor = 0 }
     end
 
@@ -1284,62 +1221,6 @@ local function sortedOptions(list)
     return list
 end
 
-local function configuredItems()
-    local resourceName = Config.Integrations.InventoryResource
-    if resourceStarted(resourceName) then
-        local ok, items = pcall(function()
-            return exports[resourceName]:Items()
-        end)
-
-        if ok and type(items) == 'table' then
-            local list = {}
-            for name, item in pairs(items) do
-                if type(item) == 'table' then
-                    list[#list + 1] = {
-                        name = tostring(item.name or name),
-                        label = tostring(item.label or item.name or name)
-                    }
-                elseif type(name) == 'string' then
-                    list[#list + 1] = { name = name, label = name }
-                end
-            end
-
-            if #list > 0 then return sortedOptions(list) end
-        end
-    end
-
-    return Config.Items
-end
-
-local function configuredVehicles()
-    if qbxStarted() then
-        local ok, vehicles = pcall(function()
-            return exports.qbx_core:GetVehiclesByName()
-        end)
-
-        if ok and type(vehicles) == 'table' then
-            local list = {}
-            for key, vehicle in pairs(vehicles) do
-                if type(vehicle) == 'table' then
-                    local model = cleanText(vehicle.model or vehicle.name or key, 80)
-                    if model ~= '' then
-                        local brand = cleanText(vehicle.brand, 60)
-                        local label = cleanText(vehicle.name or vehicle.label or model, 80)
-                        if brand ~= '' and label:lower():find(brand:lower(), 1, true) ~= 1 then
-                            label = ('%s %s'):format(brand, label)
-                        end
-                        list[#list + 1] = { model = model, label = label }
-                    end
-                end
-            end
-
-            if #list > 0 then return sortedOptions(list) end
-        end
-    end
-
-    return Config.Vehicles
-end
-
 local function configuredJobs()
     if qbxStarted() then
         local ok, jobs = pcall(function()
@@ -1436,13 +1317,14 @@ local function buildPlayerList()
         local playerStaffTags = publicStaffTags(identifier, source, ids.discord)
         local vehicle = currentVehicleInfo(source)
         local gymStats = {}
+        local gymData = type(metadata.gym_data) == 'table' and metadata.gym_data or {}
         for _, stat in ipairs((Config.GymStats or {}).Stats or {}) do
             local statName = cleanText(stat.name or stat.key, 60)
             if statName ~= '' then
                 gymStats[#gymStats + 1] = {
                     name = statName,
                     label = cleanText(stat.label or statName, 80),
-                    value = tonumber(metadata[statName]) or 0
+                    value = tonumber(gymData[statName]) or 0
                 }
             end
         end
@@ -1477,7 +1359,8 @@ local function buildPlayerList()
                 lastname = charinfo.lastname or charinfo.lastName or '',
                 birthdate = charinfo.birthdate or charinfo.dob or '',
                 phone = charinfo.phone or charinfo.phoneNumber or '',
-                nationality = charinfo.nationality or ''
+                nationality = charinfo.nationality or '',
+                gender = tonumber(charinfo.gender) or 0
             },
             metadata = {
                 hunger = tonumber(metadata.hunger) or 0,
@@ -1492,7 +1375,10 @@ local function buildPlayerList()
             notes = activeNotes(identifier),
             staffTag = playerStaffTags[1],
             staffTags = playerStaffTags,
-            duty = duty[source] == true
+            duty = duty[source] == true,
+            frozen = frozen[source] == true,
+            voiceMuted = voiceMuted[source] == true,
+            chatMuted = chatMuted[source] == true
         }
     end
 
@@ -1524,7 +1410,7 @@ local function qbxOwnedVehicleRows(maxVehicles)
         if type(MySQL) == 'table' and type(MySQL.query) == 'table' and type(MySQL.query.await) == 'function' then
             local limit = math.max(1, math.min(tonumber(maxVehicles) or 80, 250))
             local plateOk, plateRows = pcall(function()
-                return MySQL.query.await('SELECT id, plate FROM player_vehicles WHERE state = 0 LIMIT ?', { limit })
+                return MySQL.query.await(('SELECT id, plate FROM player_vehicles WHERE state = 0 LIMIT %d'):format(limit))
             end)
 
             if plateOk and type(plateRows) == 'table' then
@@ -1556,7 +1442,7 @@ local function mysqlOwnedVehicleRows(maxVehicles)
 
     local limit = math.max(1, math.min(tonumber(maxVehicles) or 80, 250))
     local ok, rows = pcall(function()
-        return MySQL.query.await('SELECT id, citizenid, vehicle, mods, garage, state, coords, plate FROM player_vehicles WHERE state = 0 LIMIT ?', { limit })
+        return MySQL.query.await(('SELECT id, citizenid, vehicle, mods, garage, state, coords, plate FROM player_vehicles WHERE state = 0 LIMIT %d'):format(limit))
     end)
 
     if not ok or type(rows) ~= 'table' then return nil end
@@ -1735,13 +1621,10 @@ local function getConfigForNui()
 
     return {
         title = Config.MenuTitle,
-        logo = Config.MenuLogo or '',
+        menuKey = Config.Keybind,
+        fieldKey = Config.Wheel.Keybind,
         command = Config.Command,
         refreshInterval = Config.RefreshInterval,
-        items = configuredItems(),
-        vehicles = configuredVehicles(),
-        peds = Config.Peds,
-        weapons = Config.Weapons,
         jobs = configuredJobs(),
         gangs = configuredGangs(),
         licenses = Config.Licenses or {},
@@ -1768,6 +1651,27 @@ local function getConfigForNui()
     }
 end
 
+-- Live state from Renewed-Weathersync, the same one its /weather menu shows. nil when it is not running.
+local function getWeatherState()
+    if not resourceStarted(Config.Weather.Resource) then return nil end
+    local ok, state = pcall(function()
+        return exports[Config.Weather.Resource]:GetState(8)
+    end)
+    if not ok or type(state) ~= 'table' then return nil end
+
+    -- Rounded so the open menu is not redrawn every few seconds as the clock moves
+    if state.time then state.time = { hour = state.time.hour, minute = state.time.minute - state.time.minute % 10 } end
+    return state
+end
+
+local function runWeatherAction(name, data)
+    local ok, success, message = pcall(function()
+        return exports[Config.Weather.Resource]:RunAction(name, data)
+    end)
+    if not ok then return false, 'Renewed-Weathersync did not respond.' end
+    return success, message
+end
+
 local function buildSnapshot(source)
     local players = buildPlayerList()
     local permissions = {}
@@ -1778,6 +1682,8 @@ local function buildSnapshot(source)
 
     permissions.all = hasPermission(source, 'all')
     permissions.consoleAll = hasPermission(source, Config.Console.AllowAllPermission)
+
+    local weatherState = getWeatherState()
 
     return {
         config = getConfigForNui(),
@@ -1791,8 +1697,9 @@ local function buildSnapshot(source)
             players = #players,
             maxPlayers = GetConvarInt('sv_maxclients', 48),
             uptime = formatUptime(),
-            weather = currentWeather,
-            time = currentTime,
+            weather = weatherState and weatherState.current or currentWeather,
+            time = weatherState and weatherState.time or currentTime,
+            weatherState = weatherState,
             blackout = GlobalState.blackout == true or GlobalState.blackOut == true,
             resource = RESOURCE,
             version = GetResourceMetadata(RESOURCE, 'version', 0) or 'dev'
@@ -1811,7 +1718,7 @@ end
 
 local function sendSnapshot(source)
     if source ~= 0 and hasPermission(source, 'menu') then
-        TriggerClientEvent('snipz_adminmenu:client:snapshot', source, buildSnapshot(source))
+        TriggerClientEvent('sxAdmin:client:snapshot', source, buildSnapshot(source))
     end
 end
 
@@ -1822,61 +1729,6 @@ local function targetOrError(data)
     end
 
     return target
-end
-
-local function targetOrSelf(source, data)
-    local target = tonumber(data.target or data.targetId or data.id)
-    if not target then return source end
-    if not GetPlayerName(target) then return nil, 'Player is no longer online.' end
-    return target
-end
-
-local function safeTeleportCoords(data)
-    local coords = {
-        x = tonumber(data.x),
-        y = tonumber(data.y),
-        z = tonumber(data.z),
-        h = tonumber(data.h) or 0
-    }
-
-    if not coords.x or not coords.y or not coords.z then
-        return nil, 'Coordinates are invalid.'
-    end
-
-    local limit = tonumber(securityValue('MaxTeleportCoordinate', 12000.0)) or 12000.0
-    local minZ = tonumber(securityValue('MinTeleportZ', -1000.0)) or -1000.0
-    local maxZ = tonumber(securityValue('MaxTeleportZ', 3000.0)) or 3000.0
-
-    if math.abs(coords.x) > limit or math.abs(coords.y) > limit or coords.z < minZ or coords.z > maxZ then
-        return nil, 'Coordinates are outside the configured safe bounds.'
-    end
-
-    coords.h = clamp(coords.h, 0, 360)
-    return coords
-end
-
-local function currentServerVehicleInfo(source)
-    if source == 0 or not GetPlayerName(source) then return nil end
-
-    local ped = GetPlayerPed(source)
-    if not ped or ped == 0 or not DoesEntityExist(ped) then return nil end
-
-    local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
-    if not vehicleOk or not vehicle or vehicle == 0 or not DoesEntityExist(vehicle) then
-        return nil
-    end
-
-    local driverOk, driver = pcall(GetPedInVehicleSeat, vehicle, -1)
-    local plateOk, plate = pcall(GetVehicleNumberPlateText, vehicle)
-    local modelOk, modelHash = pcall(GetEntityModel, vehicle)
-
-    return {
-        entity = vehicle,
-        ped = ped,
-        isDriver = driverOk and driver == ped,
-        plate = normalizedPlate(plateOk and plate or ''),
-        modelHash = modelOk and tonumber(modelHash) or 0
-    }
 end
 
 local function selfTargetDeniedReason(source, action, data)
@@ -1898,8 +1750,7 @@ local function rateLimited(source)
 
     local current = GetGameTimer()
     local previous = lastAction[source] or 0
-    local cooldown = math.max(250, tonumber(securityValue('ActionCooldown', 650)) or 650)
-    if current - previous < cooldown then
+    if current - previous < Config.Security.ActionCooldown then
         return true
     end
 
@@ -1909,23 +1760,19 @@ end
 
 local function findBanForIdentifiers(identifiers)
     local currentTimeValue = now()
-    local expiredRemoved = false
 
     for banId, ban in pairs(bans) do
         if ban.expires and ban.expires ~= 0 and ban.expires <= currentTimeValue then
             bans[banId] = nil
-            expiredRemoved = true
         else
             for _, identifier in ipairs(identifiers) do
                 if ban.identifiers and ban.identifiers[identifier] then
-                    if expiredRemoved then persistStore('bans') end
                     return banId, ban
                 end
             end
         end
     end
 
-    if expiredRemoved then persistStore('bans') end
     return nil, nil
 end
 
@@ -1948,6 +1795,14 @@ local function inventoryResourceStarted()
 end
 
 local function resetHealthBuffer(target)
+    -- solstice_medical keeps the medical state on the server, so it is reset there rather than by a client event.
+    if resourceStarted('solstice_medical') then
+        pcall(function()
+            exports.solstice_medical:Heal(target)
+        end)
+        return
+    end
+
     local eventName = Config.Integrations.HealthResetEvent or Config.Integrations.ReviveEvent
     if eventName and eventName ~= '' then
         TriggerClientEvent(eventName, target)
@@ -1955,9 +1810,12 @@ local function resetHealthBuffer(target)
 end
 
 local function reviveTarget(target)
-    if resourceStarted('qbx_medical') then
+    -- solstice_medical is the medical system; qbx_medical stays as the fallback for servers that still run it.
+    local medical = resourceStarted('solstice_medical') and 'solstice_medical' or resourceStarted('qbx_medical') and 'qbx_medical'
+
+    if medical then
         local ok, revived = pcall(function()
-            return exports.qbx_medical:Revive(target)
+            return exports[medical]:Revive(target)
         end)
         if ok and revived ~= false then
             resetHealthBuffer(target)
@@ -1965,21 +1823,21 @@ local function reviveTarget(target)
         end
     end
 
-    TriggerClientEvent('snipz_adminmenu:client:revive', target, {
+    TriggerClientEvent('sxAdmin:client:revive', target, {
         reviveEvent = Config.Integrations.ReviveEvent,
         healthResetEvent = Config.Integrations.HealthResetEvent
     })
 end
 
 local function triggerClothing(target)
-    TriggerClientEvent('snipz_adminmenu:client:clothing', target, {
+    TriggerClientEvent('sxAdmin:client:clothing', target, {
         event = Config.Integrations.ClothingEvent,
         fallbacks = Config.Integrations.ClothingFallbackEvents
     })
 end
 
 local function triggerAppearanceAction(target, action)
-    TriggerClientEvent('snipz_adminmenu:client:appearanceAction', target, {
+    TriggerClientEvent('sxAdmin:client:appearanceAction', target, {
         action = action,
         barberEvent = Config.Integrations.BarberEvent,
         tattooEvent = Config.Integrations.TattooEvent,
@@ -2057,8 +1915,7 @@ end
 
 local function addItem(target, item, amount, metadata)
     item = cleanText(item, 80)
-    amount = clamp(amount, 1, tonumber(securityValue('MaxItemAmount', 1000)) or 1000)
-    metadata = safePayload(metadata or {}, 0)
+    amount = clamp(amount, 1, 100000)
 
     if inventoryResourceStarted() then
         local ok, result = pcall(function()
@@ -2078,7 +1935,7 @@ end
 
 local function removeItem(target, item, amount)
     item = cleanText(item, 80)
-    amount = clamp(amount, 1, tonumber(securityValue('MaxItemAmount', 1000)) or 1000)
+    amount = clamp(amount, 1, 100000)
 
     if inventoryResourceStarted() then
         local ok, result = pcall(function()
@@ -2162,29 +2019,36 @@ end
 
 local function moneyAction(target, mode, account, amount)
     account = cleanText(account, 40)
-    if not moneyAccountAllowed(account) then
-        return false
-    end
+    amount = math.floor(clamp(amount, 0, 100000000))
 
-    amount = clamp(amount, 0, tonumber(securityValue('MaxMoneyAmount', 10000000)) or 10000000)
+    if not qbxStarted() then return false, 'qbx_core is not running.' end
 
     local player = getQbxPlayer(target)
-    if not player or not player.Functions then
-        return false
+    if not player or not player.PlayerData then
+        return false, 'Player is not loaded.'
     end
 
-    local method = ({
-        add = 'AddMoney',
-        remove = 'RemoveMoney',
-        set = 'SetMoney'
-    })[mode]
-
-    if not method or type(player.Functions[method]) ~= 'function' then
-        return false
+    if not player.PlayerData.money or player.PlayerData.money[account] == nil then
+        return false, ('Account "%s" does not exist on this server.'):format(account)
     end
 
-    local ok, result = pcall(player.Functions[method], account, amount, RESOURCE)
-    return ok and result ~= false
+    local method = ({ add = 'AddMoney', remove = 'RemoveMoney', set = 'SetMoney' })[mode]
+    if not method then return false, 'Unknown money action.' end
+
+    local ok, result = pcall(function()
+        return exports.qbx_core[method](exports.qbx_core, target, account, amount, 'admin menu')
+    end)
+
+    if not ok then
+        print(('[sxAdmin] %s(%s, %s, %s) errored: %s'):format(method, target, account, amount, tostring(result)))
+        return false, 'Money update errored (see server console).'
+    end
+
+    if result == false then
+        return false, ('qbx_core refused %s on %s.'):format(method, account)
+    end
+
+    return true
 end
 
 local function executeConfiguredCommand(template, ...)
@@ -2212,21 +2076,11 @@ local function consoleCommandAllowed(source, command)
     return false
 end
 
-local function safeConsoleCommand(value)
-    local command = cleanText(value, 180)
-    if command == '' then return nil, 'Command is empty.' end
-    if command:find('[;&|`<>]', 1) then
-        return nil, 'Command contains blocked control characters.'
-    end
-
-    return command
-end
-
 local handlers = {}
 
 local function releaseMenuFocus(source)
     if source and source > 0 then
-        TriggerClientEvent('snipz_adminmenu:client:forceClose', source)
+        TriggerClientEvent('sxAdmin:client:forceClose', source)
         Wait(75)
     end
 end
@@ -2271,7 +2125,7 @@ handlers.announce = function(source, data)
         return true, 'Announcement sent through FxPanel.'
     end
 
-    TriggerClientEvent('snipz_adminmenu:client:announcement', -1, {
+    TriggerClientEvent('sxAdmin:client:announcement', -1, {
         message = message
     })
 
@@ -2286,7 +2140,7 @@ handlers['player.message'] = function(source, data)
     local message = cleanText(data.message, 220)
     if message == '' then return false, 'Message is empty.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:staffMessage', target, {
+    TriggerClientEvent('sxAdmin:client:staffMessage', target, {
         message = message,
         actor = actorName(source)
     })
@@ -2314,7 +2168,7 @@ handlers['player.noteAdd'] = function(source, data)
     }
 
     table.insert(notes[identifier], 1, entry)
-    persistStore('notes')
+    saveJsonFile(Config.Security.NotesFile, notes)
     logAction(source, 'Add Note', actorName(target), noteText)
     return true, 'Note added.'
 end
@@ -2339,7 +2193,7 @@ handlers['player.noteEdit'] = function(source, data)
             note.updated = now()
             note.updatedBy = actorName(source)
             note.updatedById = source
-            persistStore('notes')
+            saveJsonFile(Config.Security.NotesFile, notes)
             logAction(source, 'Edit Note', actorName(target), noteText)
             return true, 'Note updated.'
         end
@@ -2364,7 +2218,7 @@ handlers['player.noteDelete'] = function(source, data)
             end
 
             table.remove(list, index)
-            persistStore('notes')
+            saveJsonFile(Config.Security.NotesFile, notes)
             logAction(source, 'Delete Note', actorName(target), note.note or noteId)
             return true, 'Note deleted.'
         end
@@ -2389,7 +2243,7 @@ handlers['staff.tagSet'] = function(source, data)
         time = now()
     }
 
-    persistStore('staffTags')
+    saveJsonFile(Config.Security.StaffTagsFile, staffTags)
     logAction(source, 'Set Staff Tag', actorName(target), tag.label)
     return true, 'Staff tag updated.'
 end
@@ -2406,7 +2260,7 @@ handlers['staff.tagClear'] = function(source, data)
     local existing = staffTags[identifier]
     local label = type(existing) == 'table' and existing.label or tostring(existing or '')
     staffTags[identifier] = nil
-    persistStore('staffTags')
+    saveJsonFile(Config.Security.StaffTagsFile, staffTags)
     logAction(source, 'Clear Staff Tag', actorName(target), label)
     return true, 'Staff tag cleared.'
 end
@@ -2422,7 +2276,7 @@ local function addLocalWarning(source, target, reason)
         reason = reason
     })
 
-    persistStore('warnings')
+    saveJsonFile(Config.Security.WarningsFile, warnings)
 end
 
 handlers['player.warn'] = function(source, data)
@@ -2461,7 +2315,7 @@ handlers['player.warnEdit'] = function(source, data)
             warning.updated = now()
             warning.updatedBy = actorName(source)
             warning.updatedById = source
-            persistStore('warnings')
+            saveJsonFile(Config.Security.WarningsFile, warnings)
             logAction(source, 'Edit Warning', actorName(target), reason)
             return true, 'Warning updated.'
         end
@@ -2482,7 +2336,7 @@ handlers['player.warnDelete'] = function(source, data)
     for index, warning in ipairs(list) do
         if warningId(warning, index) == warnId then
             table.remove(list, index)
-            persistStore('warnings')
+            saveJsonFile(Config.Security.WarningsFile, warnings)
             logAction(source, 'Delete Warning', actorName(target), warning.reason or warnId)
             return true, 'Warning deleted.'
         end
@@ -2517,8 +2371,8 @@ handlers['player.ban'] = function(source, data)
     local reason = cleanText(data.reason, 220)
     if reason == '' then reason = 'Banned by staff.' end
 
-    local minutes = clamp(data.duration, 0, tonumber(securityValue('MaxBanMinutes', 5256000)) or 5256000)
-    local fxPanelDuration = formatFxPanelDuration(minutes)
+    local minutes = tonumber(data.duration) or 0
+    local fxPanelDuration = formatFxPanelDuration(data.duration)
     local fxPanelHandled, fxPanelError = runFxPanelModerationExport(source, 'banPlayer', 'players.ban', target, reason, fxPanelDuration)
     if fxPanelHandled == false then return false, fxPanelError end
 
@@ -2543,10 +2397,11 @@ handlers['player.ban'] = function(source, data)
         admin = actorName(source),
         created = now(),
         expires = expires,
-        identifiers = idSet
+        identifiers = idSet,
+        linkKeys = keySet(sameAccountKeys(target))
     }
 
-    persistStore('bans')
+    saveJsonFile(Config.Security.BanFile, bans)
     DropPlayer(target, getBanMessage(bans[banId]))
     return true, 'Player banned.'
 end
@@ -2557,7 +2412,7 @@ handlers['ban.remove'] = function(source, data)
 
     local name = bans[banId].name or banId
     bans[banId] = nil
-    persistStore('bans')
+    saveJsonFile(Config.Security.BanFile, bans)
     logAction(source, 'Unban', name, banId)
     return true, 'Ban removed.'
 end
@@ -2574,15 +2429,13 @@ end
 
 handlers['player.reviveRadius'] = function(source, data)
     local radius = clamp(data.radius, 1, 100)
-    local originCoords = getCoords(source)
-    if not originCoords then return false, 'Your coordinates are unavailable.' end
-    local origin = vector3(originCoords.x, originCoords.y, originCoords.z)
+    local origin = GetEntityCoords(GetPlayerPed(source))
     local revived = 0
 
     for _, value in ipairs(GetPlayers()) do
         local target = tonumber(value)
         local ped = GetPlayerPed(target)
-        if ped and ped ~= 0 and DoesEntityExist(ped) and #(origin - GetEntityCoords(ped)) <= radius then
+        if ped and ped ~= 0 and #(origin - GetEntityCoords(ped)) <= radius then
             reviveTarget(target)
             revived = revived + 1
         end
@@ -2596,37 +2449,48 @@ handlers['player.heal'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    TriggerClientEvent('snipz_adminmenu:client:heal', target, {
+    TriggerClientEvent('sxAdmin:client:heal', target, {
         armor = data.armor == true,
         healthResetEvent = Config.Integrations.HealthResetEvent
     })
+    resetHealthBuffer(target)
 
     logAction(source, 'Heal', actorName(target), data.armor and 'Health and armor' or 'Health')
     return true, 'Player healed.'
+end
+
+-- Shared by the menu's "Fill food & water" action and /feed. Hunger and thirst are qbx metadata, mirrored to the
+-- state bag and the HUD the same way player.setNeeds does it, so the bars move without waiting for a relog.
+local function fillFoodAndWater(target)
+    if not qbxStarted() or not getQbxPlayer(target) then
+        return false, 'Food and water need a loaded character.'
+    end
+
+    local ok = pcall(function()
+        exports.qbx_core:SetMetadata(target, 'hunger', 100)
+        exports.qbx_core:SetMetadata(target, 'thirst', 100)
+    end)
+    if not ok then
+        return false, 'Could not update hunger and thirst.'
+    end
+
+    local state = Player(target).state
+    state:set('hunger', 100, true)
+    state:set('thirst', 100, true)
+    TriggerClientEvent('hud:client:UpdateNeeds', target, 100, 100)
+
+    return true
 end
 
 handlers['player.feed'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    local updated = false
-    if qbxStarted() then
-        local ok = pcall(function()
-            exports.qbx_core:SetMetadata(target, 'hunger', 100)
-            exports.qbx_core:SetMetadata(target, 'thirst', 100)
-        end)
-        updated = ok
-    end
+    local updated, reason = fillFoodAndWater(target)
+    if not updated then return false, reason end
 
-    if not updated then
-        TriggerClientEvent('snipz_adminmenu:client:heal', target, {
-            armor = false,
-            healthResetEvent = Config.Integrations.HealthResetEvent
-        })
-    end
-
-    logAction(source, 'Food Water', actorName(target), updated and 'Metadata updated' or 'Fallback heal')
-    return true, 'Food and water updated.'
+    logAction(source, 'Food Water', actorName(target), 'Hunger and thirst set to 100')
+    return true, 'Food and water filled.'
 end
 
 handlers['player.resetStatus'] = function(source, data)
@@ -2643,7 +2507,7 @@ handlers['player.resetStatus'] = function(source, data)
         updated = ok
     end
 
-    TriggerClientEvent('snipz_adminmenu:client:resetStatus', target, {
+    TriggerClientEvent('sxAdmin:client:resetStatus', target, {
         healthResetEvent = Config.Integrations.HealthResetEvent
     })
 
@@ -2656,7 +2520,7 @@ handlers['player.setArmor'] = function(source, data)
     if not target then return false, err end
 
     local amount = clamp(data.amount, 0, 100)
-    TriggerClientEvent('snipz_adminmenu:client:setArmor', target, amount)
+    TriggerClientEvent('sxAdmin:client:setArmor', target, amount)
     logAction(source, 'Set Armor', actorName(target), tostring(amount))
     return true, 'Armor updated.'
 end
@@ -2666,7 +2530,8 @@ handlers['player.voiceMute'] = function(source, data)
     if not target then return false, err end
 
     local state = data.state == true
-    TriggerClientEvent('snipz_adminmenu:client:voiceMute', target, state)
+    TriggerClientEvent('sxAdmin:client:voiceMute', target, state)
+    voiceMuted[target] = state or nil
     logAction(source, state and 'Voice Mute' or 'Voice Unmute', actorName(target), '')
     return true, state and 'Voice muted.' or 'Voice unmuted.'
 end
@@ -2685,7 +2550,7 @@ handlers['player.handsUp'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    TriggerClientEvent('snipz_adminmenu:client:handsUp', target)
+    TriggerClientEvent('sxAdmin:client:handsUp', target)
     logAction(source, 'Force Hands Up', actorName(target), '')
     return true, 'Hands-up animation requested.'
 end
@@ -2703,13 +2568,13 @@ handlers['player.escort'] = function(source, data)
 
     if state then
         escortSessions[target] = source
-        TriggerClientEvent('snipz_adminmenu:client:escort', target, source, true)
+        TriggerClientEvent('sxAdmin:client:escort', target, source, true)
         logAction(source, 'Escort Start', actorName(target), '')
         return true, 'Escort started.'
     end
 
     escortSessions[target] = nil
-    TriggerClientEvent('snipz_adminmenu:client:escort', target, source, false)
+    TriggerClientEvent('sxAdmin:client:escort', target, source, false)
     logAction(source, 'Escort Stop', actorName(target), '')
     return true, 'Escort stopped.'
 end
@@ -2718,7 +2583,7 @@ handlers['player.seatVehicle'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    TriggerClientEvent('snipz_adminmenu:client:seatVehicle', target)
+    TriggerClientEvent('sxAdmin:client:seatVehicle', target)
     logAction(source, 'Seat In Vehicle', actorName(target), '')
     return true, 'Seat request sent.'
 end
@@ -2778,7 +2643,7 @@ handlers['player.cuff'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    TriggerClientEvent('snipz_adminmenu:client:setCuffed', target, true)
+    TriggerClientEvent('sxAdmin:client:setCuffed', target, true)
     logAction(source, 'Cuff', actorName(target), '')
     return true, 'Player cuffed.'
 end
@@ -2787,7 +2652,7 @@ handlers['player.uncuff'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    TriggerClientEvent('snipz_adminmenu:client:setCuffed', target, false)
+    TriggerClientEvent('sxAdmin:client:setCuffed', target, false)
     logAction(source, 'Uncuff', actorName(target), '')
     return true, 'Player uncuffed.'
 end
@@ -2796,7 +2661,7 @@ handlers['player.kill'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    TriggerClientEvent('snipz_adminmenu:client:kill', target)
+    TriggerClientEvent('sxAdmin:client:kill', target)
     logAction(source, 'Kill', actorName(target), '')
     return true, 'Player killed.'
 end
@@ -2805,7 +2670,8 @@ handlers['player.freeze'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    TriggerClientEvent('snipz_adminmenu:client:freeze', target, data.state == true)
+    TriggerClientEvent('sxAdmin:client:freeze', target, data.state == true)
+    frozen[target] = data.state == true or nil
     logAction(source, 'Freeze', actorName(target), data.state and 'Frozen' or 'Unfrozen')
     return true, data.state and 'Player frozen.' or 'Player unfrozen.'
 end
@@ -2814,7 +2680,7 @@ handlers['player.slap'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    TriggerClientEvent('snipz_adminmenu:client:slap', target)
+    TriggerClientEvent('sxAdmin:client:slap', target)
     logAction(source, 'Slap', actorName(target), '')
     return true, 'Player slapped.'
 end
@@ -2823,7 +2689,7 @@ handlers['player.explode'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    TriggerClientEvent('snipz_adminmenu:client:explode', target)
+    TriggerClientEvent('sxAdmin:client:explode', target)
     logAction(source, 'Explode', actorName(target), '')
     return true, 'Explosion triggered.'
 end
@@ -2832,16 +2698,61 @@ handlers['player.burn'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    TriggerClientEvent('snipz_adminmenu:client:burn', target)
+    TriggerClientEvent('sxAdmin:client:burn', target)
     logAction(source, 'Burn', actorName(target), '')
     return true, 'Fire triggered.'
+end
+
+local trollLabels = {
+    launch = 'Launch',
+    drunk = 'Make Drunk',
+    dance = 'Force Dance',
+    flashbang = 'Flashbang',
+    popTires = 'Pop Tires',
+    killEngine = 'Kill Engine'
+}
+
+for troll, label in pairs(trollLabels) do
+    handlers['player.' .. troll] = function(source, data)
+        local target, err = targetOrError(data)
+        if not target then return false, err end
+
+        TriggerClientEvent('sxAdmin:client:troll', target, troll)
+        logAction(source, label, actorName(target), '')
+        return true, label .. ' sent.'
+    end
+end
+
+handlers['server.bringAll'] = function(source)
+    local coords = getCoords(source)
+    if not coords then return false, 'Your coordinates are unavailable.' end
+
+    local count = 0
+    for _, id in ipairs(GetPlayers()) do
+        local target = tonumber(id)
+        if target ~= source then
+            returnCoords[target] = getCoords(target)
+            TriggerClientEvent('sxAdmin:client:teleport', target, coords)
+            count = count + 1
+        end
+    end
+
+    logAction(source, 'Bring All', 'Server', ('%d players'):format(count))
+    return true, ('Brought %d players. Use Return on each to send them back.'):format(count)
+end
+
+handlers['self.clearArea'] = function(source, data)
+    local radius = clamp(data.radius, 5, 150)
+    TriggerClientEvent('sxAdmin:client:clearArea', source, radius)
+    logAction(source, 'Clear Area', actorName(source), ('%dm'):format(radius))
+    return true, ('Clearing %dm around you.'):format(radius)
 end
 
 handlers['player.ragdoll'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    TriggerClientEvent('snipz_adminmenu:client:ragdoll', target)
+    TriggerClientEvent('sxAdmin:client:ragdoll', target)
     logAction(source, 'Ragdoll', actorName(target), '')
     return true, 'Player ragdolled.'
 end
@@ -2853,13 +2764,13 @@ handlers['player.spectate'] = function(source, data)
     local coords = getCoords(target)
     if not coords then return false, 'Target coordinates are unavailable.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:spectate', source, target, coords)
+    TriggerClientEvent('sxAdmin:client:spectate', source, target, coords)
     logAction(source, 'Spectate', actorName(target), '')
     return true, 'Spectate requested.'
 end
 
 handlers['player.spectateStop'] = function(source)
-    TriggerClientEvent('snipz_adminmenu:client:spectate', source, false)
+    TriggerClientEvent('sxAdmin:client:spectate', source, false)
     logAction(source, 'Spectate Stop', actorName(source), '')
     return true, 'Spectate stopped.'
 end
@@ -2873,21 +2784,21 @@ handlers['player.control'] = function(source, data)
 
     local previousTarget = controlSessions[source]
     if previousTarget and previousTarget ~= target and GetPlayerName(previousTarget) then
-        TriggerClientEvent('snipz_adminmenu:client:controlledState', previousTarget, source, false)
+        TriggerClientEvent('sxAdmin:client:controlledState', previousTarget, source, false)
     end
 
     for admin, controlledTarget in pairs(controlSessions) do
         if admin ~= source and controlledTarget == target then
             controlSessions[admin] = nil
             if GetPlayerName(admin) then
-                TriggerClientEvent('snipz_adminmenu:client:controlStop', admin)
+                TriggerClientEvent('sxAdmin:client:controlStop', admin)
             end
         end
     end
 
     controlSessions[source] = target
-    TriggerClientEvent('snipz_adminmenu:client:controlledState', target, source, true)
-    TriggerClientEvent('snipz_adminmenu:client:controlStart', source, target, coords)
+    TriggerClientEvent('sxAdmin:client:controlledState', target, source, true)
+    TriggerClientEvent('sxAdmin:client:controlStart', source, target, coords)
     logAction(source, 'Control Start', actorName(target), '')
     return true, 'Control started.'
 end
@@ -2895,12 +2806,11 @@ end
 handlers['player.controlStop'] = function(source)
     local target = controlSessions[source]
     if target and GetPlayerName(target) then
-        TriggerClientEvent('snipz_adminmenu:client:controlledState', target, source, false)
+        TriggerClientEvent('sxAdmin:client:controlledState', target, source, false)
     end
 
     controlSessions[source] = nil
-    lastControlInput[source] = nil
-    TriggerClientEvent('snipz_adminmenu:client:controlStop', source)
+    TriggerClientEvent('sxAdmin:client:controlStop', source)
     logAction(source, 'Control Stop', actorName(source), '')
     return true, 'Control stopped.'
 end
@@ -2912,7 +2822,7 @@ handlers['player.goto'] = function(source, data)
     local coords = getCoords(target)
     if not coords then return false, 'Target coordinates are unavailable.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:teleport', source, coords)
+    TriggerClientEvent('sxAdmin:client:teleport', source, coords)
     logAction(source, 'Goto', actorName(target), '')
     return true, 'Teleported to player.'
 end
@@ -2925,7 +2835,7 @@ handlers['player.bring'] = function(source, data)
     if not coords then return false, 'Your coordinates are unavailable.' end
 
     returnCoords[target] = getCoords(target)
-    TriggerClientEvent('snipz_adminmenu:client:teleport', target, coords)
+    TriggerClientEvent('sxAdmin:client:teleport', target, coords)
     logAction(source, 'Bring', actorName(target), '')
     return true, 'Player brought.'
 end
@@ -2937,7 +2847,7 @@ handlers['player.return'] = function(source, data)
     local coords = returnCoords[target]
     if not coords then return false, 'No return location is saved for this player.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:teleport', target, coords)
+    TriggerClientEvent('sxAdmin:client:teleport', target, coords)
     returnCoords[target] = nil
     logAction(source, 'Return Player', actorName(target), ('%.2f %.2f %.2f'):format(coords.x or 0, coords.y or 0, coords.z or 0))
     return true, 'Player returned.'
@@ -2962,16 +2872,24 @@ handlers['player.teleportPreset'] = function(source, data)
     if not preset then return false, 'Teleport preset was not found.' end
 
     returnCoords[target] = getCoords(target)
-    TriggerClientEvent('snipz_adminmenu:client:teleport', target, preset.coords)
+    TriggerClientEvent('sxAdmin:client:teleport', target, preset.coords)
     logAction(source, 'Teleport Preset', actorName(target), preset.label or preset.name or '')
     return true, 'Player teleported.'
 end
 
 handlers['player.teleportCoords'] = function(source, data)
-    local coords, coordsErr = safeTeleportCoords(data)
-    if not coords then return false, coordsErr end
+    local coords = {
+        x = tonumber(data.x),
+        y = tonumber(data.y),
+        z = tonumber(data.z),
+        h = tonumber(data.h) or 0
+    }
 
-    TriggerClientEvent('snipz_adminmenu:client:teleport', source, coords)
+    if not coords.x or not coords.y or not coords.z then
+        return false, 'Coordinates are invalid.'
+    end
+
+    TriggerClientEvent('sxAdmin:client:teleport', source, coords)
     logAction(source, 'Teleport Coords', actorName(source), ('%.2f %.2f %.2f'):format(coords.x, coords.y, coords.z))
     return true, 'Teleported.'
 end
@@ -2979,20 +2897,33 @@ end
 handlers['player.openInventory'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
+    if not inventoryResourceStarted() then return false, 'Inventory integration is not available.' end
 
-    if inventoryResourceStarted() then
-        releaseMenuFocus(source)
-        local ok = pcall(function()
-            exports[Config.Integrations.InventoryResource]:forceOpenInventory(source, 'player', target)
+    local resource = Config.Integrations.InventoryResource
+    local staffId = primaryIdentifier(source)
+    local targetId = primaryIdentifier(target)
+    releaseMenuFocus(source)
+    if not GetPlayerName(source) or primaryIdentifier(source) ~= staffId then
+        return false, 'Staff session changed.'
+    end
+    if not GetPlayerName(target) or primaryIdentifier(target) ~= targetId then
+        return false, 'Player is no longer online.'
+    end
+
+    if target == source and resource == 'ox_inventory' then
+        -- ox_inventory only force-opens a second inventory. Use the normal personal inventory here.
+        TriggerClientEvent('ox_inventory:openInventory', source)
+    else
+        local ok, opened = pcall(function()
+            return exports[resource]:forceOpenInventory(source, 'player', target)
         end)
-
-        if ok then
-            logAction(source, 'Open Inventory', actorName(target), Config.Integrations.InventoryResource)
-            return true, 'Inventory opened.'
+        if not ok or opened == false or (resource == 'ox_inventory' and not opened) then
+            return false, 'Could not open that inventory. It may already be in use.'
         end
     end
 
-    return false, 'Inventory integration is not available.'
+    logAction(source, 'Open Inventory', actorName(target), resource)
+    return true, 'Opening inventory.'
 end
 
 handlers['player.clearInventory'] = function(source, data)
@@ -3065,10 +2996,10 @@ handlers['player.setPed'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    local model, modelErr = configuredValueOrError(Config.Peds or {}, data.model, { 'model', 'name' }, 'model', 'Ped model')
-    if not model then return false, modelErr end
+    local model = cleanText(data.model, 80)
+    if model == '' then return false, 'Ped model is required.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:setPed', target, model)
+    TriggerClientEvent('sxAdmin:client:setPed', target, model)
     logAction(source, 'Set Ped', actorName(target), model)
     return true, 'Ped changed.'
 end
@@ -3077,10 +3008,10 @@ handlers['player.giveWeapon'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    local weapon, weaponErr = configuredValueOrError(Config.Weapons or {}, data.weapon or data.name, { 'name', 'weapon' }, 'name', 'Weapon')
-    if not weapon then return false, weaponErr end
+    local weapon = cleanText(data.weapon or data.name, 80)
+    if weapon == '' then return false, 'Weapon is required.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:giveWeapon', target, weapon, clamp(data.ammo, 1, tonumber(securityValue('MaxWeaponAmmo', 5000)) or 5000))
+    TriggerClientEvent('sxAdmin:client:giveWeapon', target, weapon, clamp(data.ammo, 1, 9999))
     logAction(source, 'Give Weapon', actorName(target), weapon)
     return true, 'Weapon given.'
 end
@@ -3089,7 +3020,7 @@ handlers['player.clearWeapons'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    TriggerClientEvent('snipz_adminmenu:client:clearWeapons', target)
+    TriggerClientEvent('sxAdmin:client:clearWeapons', target)
     logAction(source, 'Clear Weapons', actorName(target), '')
     return true, 'Weapons cleared.'
 end
@@ -3119,10 +3050,9 @@ handlers['player.setJob'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    local job, jobErr, jobEntry = configuredValueOrError(Config.Jobs or {}, data.job, { 'name', 'job' }, 'name', 'Job')
-    if not job then return false, jobErr end
+    local job = cleanText(data.job, 60)
     local grade = clamp(data.grade, 0, 100)
-    if not gradeAllowed(jobEntry, grade) then return false, 'Job grade is not configured.' end
+    if job == '' then return false, 'Job is required.' end
 
     if qbxStarted() then
         local ok = pcall(function()
@@ -3150,10 +3080,9 @@ handlers['player.setGang'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    local gang, gangErr, gangEntry = configuredValueOrError(Config.Gangs or {}, data.gang or data.name, { 'name', 'gang' }, 'name', 'Gang')
-    if not gang then return false, gangErr end
+    local gang = cleanText(data.gang or data.name, 60)
     local grade = clamp(data.grade, 0, 100)
-    if not gradeAllowed(gangEntry, grade) then return false, 'Gang grade is not configured.' end
+    if gang == '' then return false, 'Gang is required.' end
 
     if qbxStarted() then
         local ok = pcall(function()
@@ -3175,6 +3104,79 @@ handlers['player.setGang'] = function(source, data)
     end
 
     return false, 'Could not update gang.'
+end
+
+handlers['player.editIdentity'] = function(source, data)
+    local target, err = targetOrError(data)
+    if not target then return false, err end
+    if not qbxStarted() then return false, 'qbx_core is not running.' end
+
+    local player = getQbxPlayer(target)
+    if not player then return false, 'Player has no character loaded.' end
+
+    local firstname = cleanText(data.firstname, 40)
+    local lastname = cleanText(data.lastname, 40)
+    local birthdate = cleanText(data.birthdate, 10)
+    local nationality = cleanText(data.nationality, 40)
+    if firstname == '' or lastname == '' then return false, 'First and last name are required.' end
+    if birthdate ~= '' and not birthdate:match('^%d%d%d%d%-%d%d%-%d%d$') then
+        return false, 'Birthdate must be YYYY-MM-DD.'
+    end
+
+    local old = player.PlayerData.charinfo or {}
+    local oldName = ('%s %s'):format(old.firstname or '?', old.lastname or '?')
+    local changes = {
+        firstname = firstname,
+        lastname = lastname,
+        birthdate = birthdate ~= '' and birthdate or old.birthdate,
+        nationality = nationality ~= '' and nationality or old.nationality,
+        gender = tonumber(data.gender) == 1 and 1 or 0
+    }
+
+    for key, value in pairs(changes) do
+        exports.qbx_core:SetCharInfo(target, key, value)
+    end
+    pcall(function() exports.qbx_core:Save(target) end)
+
+    notify(target, ('An admin updated your identity to %s %s.'):format(firstname, lastname), 'inform')
+    logAction(source, 'Edit Identity', actorName(target), ('%s -> %s %s, DOB %s, %s, %s'):format(
+        oldName, firstname, lastname, changes.birthdate or '-', changes.nationality or '-', changes.gender == 1 and 'female' or 'male'))
+    return true, 'Identity updated.'
+end
+
+handlers['player.setNeeds'] = function(source, data)
+    local target, err = targetOrError(data)
+    if not target then return false, err end
+    if not getQbxPlayer(target) then return false, 'Player has no character loaded.' end
+
+    local needs = {
+        hunger = clamp(data.hunger, 0, 100),
+        thirst = clamp(data.thirst, 0, 100),
+        stress = clamp(data.stress, 0, 100)
+    }
+
+    local state = Player(target).state
+    for key, value in pairs(needs) do
+        exports.qbx_core:SetMetadata(target, key, value)
+        state:set(key, value, true)
+    end
+    TriggerClientEvent('hud:client:UpdateNeeds', target, needs.hunger, needs.thirst)
+    TriggerClientEvent('hud:client:UpdateStress', target, needs.stress)
+
+    logAction(source, 'Set Needs', actorName(target), ('hunger %d, thirst %d, stress %d'):format(needs.hunger, needs.thirst, needs.stress))
+    return true, 'Needs updated.'
+end
+
+handlers['player.logout'] = function(source, data)
+    local target, err = targetOrError(data)
+    if not target then return false, err end
+    if not getQbxPlayer(target) then return false, 'Player has no character loaded.' end
+
+    CreateThread(function()
+        exports.qbx_core:Logout(target)
+    end)
+    logAction(source, 'Send To Character Select', actorName(target), '')
+    return true, 'Player sent to character select.'
 end
 
 handlers['player.setDuty'] = function(source, data)
@@ -3211,8 +3213,8 @@ handlers['player.setLicense'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    local license, licenseErr = configuredValueOrError(Config.Licenses or {}, data.license or data.name, { 'name', 'license' }, 'name', 'License')
-    if not license then return false, licenseErr end
+    local license = cleanText(data.license or data.name, 60)
+    if license == '' then return false, 'License is required.' end
 
     local state = data.state ~= false
     local playerData = getPlayerData(target)
@@ -3265,30 +3267,28 @@ handlers['player.setGymStats'] = function(source, data)
     local minValue = tonumber(gymConfig.Min or gymConfig.min) or 0
     local maxValue = tonumber(gymConfig.Max or gymConfig.max) or 100
     local value = clamp(data.value, minValue, maxValue)
-    local updated = false
+    local playerData, player = getPlayerData(target)
+    if not player then return false, 'Player has no character loaded.' end
 
-    if qbxStarted() then
-        local ok, result = pcall(function()
-            exports.qbx_core:SetMetadata(target, statName, value)
-        end)
-        updated = ok and result ~= false
+    -- prompt_anim_core keeps every gym stat in one gym_data metadata table.
+    local gymData = {}
+    local saved = playerData.metadata and playerData.metadata.gym_data
+    if type(saved) == 'table' then
+        for key, current in pairs(saved) do gymData[key] = current end
     end
+    for name in pairs(allowedStats) do
+        gymData[name] = tonumber(gymData[name]) or 0
+    end
+    gymData[statName] = value
 
-    local player = getQbxPlayer(target)
-    if not updated and player and player.Functions and type(player.Functions.SetMetaData) == 'function' then
-        local ok, result = pcall(function()
-            player.Functions.SetMetaData(statName, value)
-        end)
-        updated = ok and result ~= false
-        if not updated then
-            ok, result = pcall(function()
-                player.Functions.SetMetaData(player, statName, value)
-            end)
-            updated = ok and result ~= false
-        end
-    end
+    local updated = pcall(function()
+        exports.qbx_core:SetMetadata(target, 'gym_data', gymData)
+    end)
 
     if not updated then return false, 'Could not update gym stat.' end
+
+    -- Applies the new sprint, melee and stamina effects without a relog.
+    TriggerClientEvent('gym:updateGymData', target, gymData)
 
     logAction(source, 'Set Gym Stat', actorName(target), ('%s: %s'):format(statName, value))
     return true, 'Gym stat updated.'
@@ -3299,7 +3299,7 @@ handlers['player.deleteCharacter'] = function(source, data)
     if not target then return false, err end
 
     local playerData = getPlayerData(target)
-    local citizenid = cleanText(playerData.citizenid or playerData.citizenId, 80)
+    local citizenid = cleanText(data.citizenid or playerData.citizenid or playerData.citizenId, 80)
     if citizenid == '' then return false, 'Citizen ID is missing.' end
 
     if not qbxStarted() then return false, 'qbx_core is not available.' end
@@ -3319,10 +3319,10 @@ handlers['item.give'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    local item, itemErr = configuredValueOrError(Config.Items or {}, data.item or data.name, { 'name', 'item' }, 'name', 'Item')
-    if not item then return false, itemErr end
+    local item = cleanText(data.item or data.name, 80)
+    if item == '' then return false, 'Item is required.' end
 
-    local amount = clamp(data.amount, 1, tonumber(securityValue('MaxItemAmount', 1000)) or 1000)
+    local amount = clamp(data.amount, 1, 100000)
     if not addItem(target, item, amount, data.metadata) then
         return false, 'Could not give item.'
     end
@@ -3335,10 +3335,10 @@ handlers['item.remove'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    local item, itemErr = configuredValueOrError(Config.Items or {}, data.item or data.name, { 'name', 'item' }, 'name', 'Item')
-    if not item then return false, itemErr end
+    local item = cleanText(data.item or data.name, 80)
+    if item == '' then return false, 'Item is required.' end
 
-    local amount = clamp(data.amount, 1, tonumber(securityValue('MaxItemAmount', 1000)) or 1000)
+    local amount = clamp(data.amount, 1, 100000)
     if not removeItem(target, item, amount) then
         return false, 'Could not remove item.'
     end
@@ -3389,11 +3389,11 @@ handlers['money.add'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    local account = cleanText(data.account or 'cash', 40)
-    if not moneyAccountAllowed(account) then return false, 'Money account is not configured.' end
-    local amount = clamp(data.amount, 0, tonumber(securityValue('MaxMoneyAmount', 10000000)) or 10000000)
-    if not moneyAction(target, 'add', account, amount) then
-        return false, 'Could not add money.'
+    local account = data.account or 'cash'
+    local amount = clamp(data.amount, 0, 100000000)
+    local moneyOk, moneyErr = moneyAction(target, 'add', account, amount)
+    if not moneyOk then
+        return false, moneyErr or 'Could not add money.'
     end
 
     logAction(source, 'Add Money', actorName(target), ('%s %s'):format(account, amount))
@@ -3404,11 +3404,11 @@ handlers['money.remove'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    local account = cleanText(data.account or 'cash', 40)
-    if not moneyAccountAllowed(account) then return false, 'Money account is not configured.' end
-    local amount = clamp(data.amount, 0, tonumber(securityValue('MaxMoneyAmount', 10000000)) or 10000000)
-    if not moneyAction(target, 'remove', account, amount) then
-        return false, 'Could not remove money.'
+    local account = data.account or 'cash'
+    local amount = clamp(data.amount, 0, 100000000)
+    local moneyOk, moneyErr = moneyAction(target, 'remove', account, amount)
+    if not moneyOk then
+        return false, moneyErr or 'Could not remove money.'
     end
 
     logAction(source, 'Remove Money', actorName(target), ('%s %s'):format(account, amount))
@@ -3419,11 +3419,11 @@ handlers['money.set'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    local account = cleanText(data.account or 'cash', 40)
-    if not moneyAccountAllowed(account) then return false, 'Money account is not configured.' end
-    local amount = clamp(data.amount, 0, tonumber(securityValue('MaxMoneyAmount', 10000000)) or 10000000)
-    if not moneyAction(target, 'set', account, amount) then
-        return false, 'Could not set money.'
+    local account = data.account or 'cash'
+    local amount = clamp(data.amount, 0, 100000000)
+    local moneyOk, moneyErr = moneyAction(target, 'set', account, amount)
+    if not moneyOk then
+        return false, moneyErr or 'Could not set money.'
     end
 
     logAction(source, 'Set Money', actorName(target), ('%s %s'):format(account, amount))
@@ -3431,12 +3431,12 @@ handlers['money.set'] = function(source, data)
 end
 
 handlers['vehicle.spawn'] = function(source, data)
-    local model, modelErr = configuredValueOrError(Config.Vehicles or {}, data.model, { 'model', 'name' }, 'model', 'Vehicle model')
-    if not model then return false, modelErr end
+    local model = cleanText(data.model, 80)
+    if model == '' then return false, 'Vehicle model is required.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:vehicle', source, {
+    TriggerClientEvent('sxAdmin:client:vehicle', source, {
         type = 'spawn',
-        model = normalizedModel(model),
+        model = model,
         plate = cleanText(data.plate, 8),
         fuelResource = Config.Integrations.FuelResource,
         keysEvent = Config.Integrations.VehicleKeysEvent,
@@ -3451,12 +3451,12 @@ handlers['vehicle.spawnForPlayer'] = function(source, data)
     local target, err = targetOrError(data)
     if not target then return false, err end
 
-    local model, modelErr = configuredValueOrError(Config.Vehicles or {}, data.model, { 'model', 'name' }, 'model', 'Vehicle model')
-    if not model then return false, modelErr end
+    local model = cleanText(data.model, 80)
+    if model == '' then return false, 'Vehicle model is required.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:vehicle', target, {
+    TriggerClientEvent('sxAdmin:client:vehicle', target, {
         type = 'spawn',
-        model = normalizedModel(model),
+        model = model,
         plate = cleanText(data.plate, 8),
         fuelResource = Config.Integrations.FuelResource,
         keysEvent = Config.Integrations.VehicleKeysEvent,
@@ -3485,9 +3485,8 @@ handlers['vehicle.giveOwned'] = function(source, data)
     local citizenid = cleanText(playerData.citizenid or playerData.citizenId, 80)
     if citizenid == '' then return false, 'Could not find target citizen ID.' end
 
-    local model, modelErr = configuredValueOrError(Config.Vehicles or {}, data.model, { 'model', 'name' }, 'model', 'Vehicle model')
-    if not model then return false, modelErr end
-    model = normalizedModel(model)
+    local model = cleanText(data.model, 80):gsub('^%s*(.-)%s*$', '%1'):lower()
+    if model == '' then return false, 'Vehicle model is required.' end
 
     local plate = cleanText(data.plate, 15):gsub('^%s*(.-)%s*$', '%1'):upper()
     if plate == '' then plate = generatedPlate(data.prefix) end
@@ -3539,7 +3538,7 @@ handlers['vehicle.admincar'] = function(source, data)
     data = type(data) == 'table' and data or {}
 
     if type(data.props) ~= 'table' then
-        TriggerClientEvent('snipz_adminmenu:client:admincar', source)
+        TriggerClientEvent('sxAdmin:client:admincar', source)
         logAction(source, 'Admin Car Request', actorName(source), '')
         return true, 'Admin car save requested.'
     end
@@ -3552,36 +3551,34 @@ handlers['vehicle.admincar'] = function(source, data)
     local citizenid = cleanText(playerData.citizenid or playerData.citizenId, 80)
     if citizenid == '' then return false, 'Could not find your citizen ID.' end
 
-    local serverVehicle = currentServerVehicleInfo(source)
-    if not serverVehicle then return false, 'You must be inside the vehicle you want to save.' end
-    if not serverVehicle.isDriver then return false, 'You must be driving the vehicle you want to save.' end
+    local model = cleanText(data.model, 80):gsub('^%s*(.-)%s*$', '%1'):lower()
+    if model == '' then return false, 'Vehicle model is required.' end
 
-    local model, modelErr = configuredValueOrError(Config.Vehicles or {}, data.model, { 'model', 'name' }, 'model', 'Vehicle model')
-    if not model then return false, modelErr end
-    model = normalizedModel(model)
-
-    local props = safePayload(type(data.props) == 'table' and data.props or {}, 0) or {}
-    local plate = cleanText(data.plate or props.plate, 15):gsub('^%s*(.-)%s*$', '%1'):upper()
+    local props = data.props
+    local ped = GetPlayerPed(source)
+    local vehicle = ped and ped ~= 0 and vehicleEntityData(GetVehiclePedIsIn(ped, false))
+    if not vehicle then return false, 'Sit in the vehicle you want to own first.' end
+    local plate = vehicle.plate
     if plate == '' then return false, 'Vehicle plate is required.' end
-    if serverVehicle.plate ~= '' and normalizedPlate(plate) ~= serverVehicle.plate then
-        return false, 'Vehicle plate no longer matches your current vehicle.'
+    if vehicle.netId ~= tonumber(data.netId) or plate ~= normalizedPlate(data.plate or props.plate)
+        or joaat(model) % 0x100000000 ~= vehicle.modelHash % 0x100000000 then
+        return false, 'The vehicle details do not match. Try again from inside the vehicle.'
     end
-
-    local clientHash = tonumber(data.hash) or tonumber(props.model) or joaat(model)
-    if serverVehicle.modelHash ~= 0 and tonumber(clientHash) ~= serverVehicle.modelHash then
-        return false, 'Vehicle model no longer matches your current vehicle.'
-    end
+    if vehicle.vehicleId then return false, 'This vehicle is already owned.' end
 
     local existsOk, vehicleId = pcall(function()
         return exports.qbx_vehicles:GetVehicleIdByPlate(plate)
     end)
 
-    if existsOk and vehicleId then
-        return false, 'This vehicle is already owned.'
+    if not existsOk then return false, 'Could not verify vehicle ownership. Try again.' end
+    if vehicleId then return false, 'This vehicle is already owned.' end
+    if not DoesEntityExist(vehicle.entity) or GetVehiclePedIsIn(ped, false) ~= vehicle.entity
+        or normalizedPlate(GetVehicleNumberPlateText(vehicle.entity)) ~= plate then
+        return false, 'Your vehicle changed. Try again from inside the vehicle.'
     end
 
     props.plate = plate
-    props.model = serverVehicle.modelHash ~= 0 and serverVehicle.modelHash or clientHash
+    props.model = vehicle.modelHash
     props.engineHealth = tonumber(props.engineHealth) or 1000.0
     props.bodyHealth = tonumber(props.bodyHealth) or 1000.0
     props.fuelLevel = tonumber(props.fuelLevel) or 100.0
@@ -3609,42 +3606,48 @@ handlers['vehicle.admincar'] = function(source, data)
         return false, message or 'Could not save vehicle.'
     end
 
+    if DoesEntityExist(vehicle.entity) and NetworkGetNetworkIdFromEntity(vehicle.entity) == vehicle.netId
+        and normalizedPlate(GetVehicleNumberPlateText(vehicle.entity)) == plate then
+        Entity(vehicle.entity).state:set('vehicleid', idOrError, false)
+        TriggerClientEvent('sxAdmin:client:vehicleOwned', source, vehicle.netId, plate)
+    end
+
     logAction(source, 'Admin Car', actorName(source), ('%s [%s]'):format(model, plate))
-    return true, ('Vehicle saved to you. Plate: %s'):format(plate)
+    return true, ('You now own %s [%s].'):format(model, plate)
 end
 
 handlers['vehicle.repair'] = function(source, data)
-    local target, err = targetOrSelf(source, data)
-    if not target then return false, err end
+    local target = tonumber(data.target) or source
+    if not GetPlayerName(target) then return false, 'Player is no longer online.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:vehicle', target, { type = 'repair' })
+    TriggerClientEvent('sxAdmin:client:vehicle', target, { type = 'repair' })
     logAction(source, 'Repair Vehicle', actorName(target), '')
     return true, 'Vehicle repaired.'
 end
 
 handlers['vehicle.flip'] = function(source, data)
-    local target, err = targetOrSelf(source, data)
-    if not target then return false, err end
+    local target = tonumber(data.target) or source
+    if not GetPlayerName(target) then return false, 'Player is no longer online.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:vehicle', target, { type = 'flip' })
+    TriggerClientEvent('sxAdmin:client:vehicle', target, { type = 'flip' })
     logAction(source, 'Flip Vehicle', actorName(target), '')
     return true, 'Vehicle flipped.'
 end
 
 handlers['vehicle.delete'] = function(source, data)
-    local target, err = targetOrSelf(source, data)
-    if not target then return false, err end
+    local target = tonumber(data.target) or source
+    if not GetPlayerName(target) then return false, 'Player is no longer online.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:vehicle', target, { type = 'delete' })
+    TriggerClientEvent('sxAdmin:client:vehicle', target, { type = 'delete' })
     logAction(source, 'Delete Vehicle', actorName(target), '')
     return true, 'Vehicle deleted.'
 end
 
 handlers['vehicle.keys'] = function(source, data)
-    local target, err = targetOrSelf(source, data)
-    if not target then return false, err end
+    local target = tonumber(data.target) or source
+    if not GetPlayerName(target) then return false, 'Player is no longer online.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:vehicle', target, {
+    TriggerClientEvent('sxAdmin:client:vehicle', target, {
         type = 'keys',
         keysEvent = Config.Integrations.VehicleKeysEvent,
         keysResource = Config.Integrations.VehicleKeysResource
@@ -3655,10 +3658,10 @@ handlers['vehicle.keys'] = function(source, data)
 end
 
 handlers['vehicle.refuel'] = function(source, data)
-    local target, err = targetOrSelf(source, data)
-    if not target then return false, err end
+    local target = tonumber(data.target) or source
+    if not GetPlayerName(target) then return false, 'Player is no longer online.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:vehicle', target, {
+    TriggerClientEvent('sxAdmin:client:vehicle', target, {
         type = 'refuel',
         fuelResource = Config.Integrations.FuelResource
     })
@@ -3668,28 +3671,28 @@ handlers['vehicle.refuel'] = function(source, data)
 end
 
 handlers['vehicle.clean'] = function(source, data)
-    local target, err = targetOrSelf(source, data)
-    if not target then return false, err end
+    local target = tonumber(data.target) or source
+    if not GetPlayerName(target) then return false, 'Player is no longer online.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:vehicle', target, { type = 'clean' })
+    TriggerClientEvent('sxAdmin:client:vehicle', target, { type = 'clean' })
     logAction(source, 'Clean Vehicle', actorName(target), '')
     return true, 'Vehicle cleaned.'
 end
 
 handlers['vehicle.impound'] = function(source, data)
-    local target, err = targetOrSelf(source, data)
-    if not target then return false, err end
+    local target = tonumber(data.target) or source
+    if not GetPlayerName(target) then return false, 'Player is no longer online.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:vehicle', target, { type = 'delete' })
+    TriggerClientEvent('sxAdmin:client:vehicle', target, { type = 'delete' })
     logAction(source, 'Impound Vehicle', actorName(target), '')
     return true, 'Vehicle impounded.'
 end
 
 handlers['vehicle.maxMods'] = function(source, data)
-    local target, err = targetOrSelf(source, data)
-    if not target then return false, err end
+    local target = tonumber(data.target) or source
+    if not GetPlayerName(target) then return false, 'Player is no longer online.' end
 
-    TriggerClientEvent('snipz_adminmenu:client:vehicle', target, { type = 'maxMods' })
+    TriggerClientEvent('sxAdmin:client:vehicle', target, { type = 'maxMods' })
     logAction(source, 'Max Vehicle Mods', actorName(target), '')
     return true, 'Vehicle upgraded.'
 end
@@ -3699,7 +3702,7 @@ handlers['vehicle.customize'] = function(source)
         return false, 'Mechanic resource is not started.'
     end
 
-    TriggerClientEvent('snipz_adminmenu:client:vehicle', source, {
+    TriggerClientEvent('sxAdmin:client:vehicle', source, {
         type = 'customize',
         mechanicEvent = Config.Integrations.MechanicCustomisationEvent,
         mechanicId = Config.Integrations.MechanicCustomisationId,
@@ -3711,25 +3714,71 @@ handlers['vehicle.customize'] = function(source)
 end
 
 handlers['self.noclip'] = function(source)
-    TriggerClientEvent('snipz_adminmenu:client:toggleNoclip', source)
+    TriggerClientEvent('sxAdmin:client:toggleNoclip', source)
     logAction(source, 'Noclip Toggle', actorName(source), '')
     return true, 'Noclip toggled.'
 end
 
 handlers['self.godmode'] = function(source)
-    TriggerClientEvent('snipz_adminmenu:client:toggleGodmode', source)
+    TriggerClientEvent('sxAdmin:client:toggleGodmode', source)
     logAction(source, 'Godmode Toggle', actorName(source), '')
     return true, 'Godmode toggled.'
 end
 
+local toolLabels = {
+    lockpick = 'Admin Lockpick',
+    door = 'Admin Door Toggle',
+    waypoint = 'Teleport To Waypoint',
+    deleteGun = 'Delete Gun Toggle',
+    superJump = 'Super Jump Toggle',
+    fastRun = 'Fast Run Toggle'
+}
+
+for tool, label in pairs(toolLabels) do
+    handlers['self.' .. tool] = function(source)
+        TriggerClientEvent('sxAdmin:client:tool', source, {
+            type = tool,
+            keysEvent = Config.Integrations.VehicleKeysEvent,
+            keysResource = Config.Integrations.VehicleKeysResource
+        })
+        if tool ~= 'door' then logAction(source, label, actorName(source), '') end
+        return true, label .. ' used.'
+    end
+end
+
+handlers['door.set'] = function(source, data)
+    if not resourceStarted('ox_doorlock') then return false, 'ox_doorlock is not running.' end
+
+    local doorId = tonumber(data.doorId)
+    local doorState = tonumber(data.state) == 0 and 0 or 1
+    local door = doorId and exports.ox_doorlock:getDoor(doorId)
+    if not door then return false, 'Door not found.' end
+
+    local doorCoords = door.coords and vector3(door.coords.x, door.coords.y, door.coords.z)
+    if doorCoords and #(GetEntityCoords(GetPlayerPed(source)) - doorCoords) > 10.0 then
+        return false, 'You are too far from that door.'
+    end
+
+    exports.ox_doorlock:setDoorState(doorId, doorState)
+    local label = doorState == 0 and 'unlocked' or 'locked'
+    logAction(source, 'Admin Door', actorName(source), ('%s %s'):format(door.name or ('door ' .. doorId), label))
+    return true, ('Door %s.'):format(label)
+end
+
 handlers['self.invisible'] = function(source)
-    TriggerClientEvent('snipz_adminmenu:client:toggleInvisible', source)
+    TriggerClientEvent('sxAdmin:client:toggleInvisible', source)
     logAction(source, 'Invisible Toggle', actorName(source), '')
     return true, 'Invisibility toggled.'
 end
 
+handlers['self.pedBlips'] = function(source)
+    TriggerClientEvent('sxAdmin:client:togglePedBlips', source)
+    logAction(source, 'Ped Blips Toggle', actorName(source), '')
+    return true, 'Script ped blips toggled.'
+end
+
 handlers['self.blips'] = function(source)
-    TriggerClientEvent('snipz_adminmenu:client:toggleBlips', source)
+    TriggerClientEvent('sxAdmin:client:toggleBlips', source)
     logAction(source, 'Blips Toggle', actorName(source), '')
     return true, 'Player blips toggled.'
 end
@@ -3737,12 +3786,18 @@ end
 handlers['server.weather'] = function(source, data)
     local weather = cleanText(data.weather, 40):upper()
     if weather == '' then return false, 'Weather is required.' end
-    if not weatherAllowed(weather) then return false, 'Weather type is not configured.' end
 
     currentWeather = weather
+    if resourceStarted(Config.Weather.Resource) then
+        local success, message = runWeatherAction('set', { weather = weather, minutes = data.minutes })
+        if success then
+            logAction(source, 'Set Weather', 'Server', (data.minutes or 0) > 0 and ('%s for %s min'):format(weather, data.minutes) or weather)
+        end
+        return success, message
+    end
     local synced = setSyncedWeather(weather)
     if not synced then
-        TriggerClientEvent('snipz_adminmenu:client:setWeather', -1, weather)
+        TriggerClientEvent('sxAdmin:client:setWeather', -1, weather)
     end
     executeConfiguredCommand(Config.Weather.ExecuteWeatherCommand, weather)
     logAction(source, 'Set Weather', 'Server', weather)
@@ -3756,11 +3811,26 @@ handlers['server.time'] = function(source, data)
     currentTime = { hour = hour, minute = minute }
     local synced = setSyncedTime(hour, minute)
     if not synced then
-        TriggerClientEvent('snipz_adminmenu:client:setTime', -1, currentTime)
+        TriggerClientEvent('sxAdmin:client:setTime', -1, currentTime)
     end
     executeConfiguredCommand(Config.Weather.ExecuteTimeCommand, hour, minute)
     logAction(source, 'Set Time', 'Server', ('%02d:%02d'):format(hour, minute))
     return true, 'Time updated.'
+end
+
+local weatherControls = { auto = 'Weather Auto', skip = 'Weather Skip', regenerate = 'New Forecast', remove = 'Forecast Removed', freeze = 'Freeze Time' }
+
+handlers['server.weatherControl'] = function(source, data)
+    local name = cleanText(data.name, 20)
+    if not weatherControls[name] then return false, 'Unknown weather action.' end
+
+    local success, message = runWeatherAction(name, {
+        id = tonumber(data.id),
+        state = data.state == true,
+        season = data.season and cleanText(data.season, 10) or nil
+    })
+    if success then logAction(source, weatherControls[name], 'Server', message) end
+    return success, message
 end
 
 handlers['server.blackout'] = function(source, data)
@@ -3787,8 +3857,8 @@ end
 handlers['console.execute'] = function(source, data)
     if Config.Console.Enabled ~= true then return false, 'Console is disabled.' end
 
-    local command, commandErr = safeConsoleCommand(data.command)
-    if not command then return false, commandErr end
+    local command = cleanText(data.command, 180)
+    if command == '' then return false, 'Command is empty.' end
     if not consoleCommandAllowed(source, command) then
         logConsole('warn', ('Denied command from %s: %s'):format(actorName(source), command), 'console')
         return false, 'That command is not allowlisted.'
@@ -3814,36 +3884,22 @@ handlers['event.trigger'] = function(source, data)
 
     if not allowedEvent then return false, 'Event is not allowlisted.' end
 
-    local payload = allowedEvent.payload or {}
-    local customPayloadAllowed = allowedEvent.allowClientPayload == true
-        or allowedEvent.AllowClientPayload == true
-        or (securityValue('AllowCustomEventPayloads', false) == true and allowedEvent.allowClientPayload ~= false)
-
-    if customPayloadAllowed then
-        payload = data.payload or payload
-    end
-
+    local payload = data.payload or {}
     if type(payload) == 'string' then
         local ok, decoded = pcall(json.decode, payload)
         payload = ok and type(decoded) == 'table' and decoded or {}
     elseif type(payload) ~= 'table' then
         payload = {}
     end
-    payload = safePayload(payload, 0) or {}
 
     local detail = eventName
     if allowedEvent.type == 'client' then
         local target = tonumber(data.target) or -1
-        if target ~= -1 and not GetPlayerName(target) then
-            return false, 'Event target is no longer online.'
-        end
         TriggerClientEvent(eventName, target, payload)
         detail = ('%s -> target %s'):format(eventName, target)
-    elseif allowedEvent.type == 'server' or not allowedEvent.type then
+    else
         TriggerEvent(eventName, source, payload)
         detail = ('%s -> server'):format(eventName)
-    else
-        return false, 'Event type is invalid.'
     end
 
     logAction(source, 'Trigger Event', allowedEvent.label or eventName, detail)
@@ -3851,10 +3907,20 @@ handlers['event.trigger'] = function(source, data)
     return true, 'Event triggered.'
 end
 
+-- Let SD handle the panel's actions and audit trail under its own ACE checks.
+lib.callback.register('sxAdmin:server:housing', function(source)
+    if not hasPermission(source, 'housing') or not (IsPlayerAceAllowed(source, 'command.housingadmin')
+        or IsPlayerAceAllowed(source, 'sd_housing.edit')) then
+        return { ok = false, message = Config.Ace.DenyMessage }
+    end
+    if GetResourceState('sd-housing') ~= 'started' then
+        return { ok = false, message = 'SD Housing is offline.' }
+    end
+    return { ok = true }
+end)
+
 local function handleAction(source, data)
     if type(data) ~= 'table' then return end
-    if source == 0 then return end
-    data = safePayload(data, 0) or {}
 
     local action = cleanText(data.action, 80)
     local permission = actionPermissions[action] or 'menu'
@@ -3899,20 +3965,10 @@ local function handleAction(source, data)
     sendSnapshot(source)
 end
 
-RegisterNetEvent('snipz_adminmenu:server:controlInput', function(payload)
+RegisterNetEvent('sxAdmin:server:controlInput', function(payload)
     local source = source
     local target = controlSessions[source]
     if not target or not GetPlayerName(target) or type(payload) ~= 'table' then return end
-    if not hasPermission(source, 'spectate') then
-        controlSessions[source] = nil
-        TriggerClientEvent('snipz_adminmenu:client:controlStop', source)
-        return
-    end
-
-    local current = GetGameTimer()
-    local minInterval = math.max(25, tonumber(securityValue('ControlInputCooldown', 45)) or 45)
-    if lastControlInput[source] and current - lastControlInput[source] < minInterval then return end
-    lastControlInput[source] = current
 
     local input = {
         x = math.max(-8.0, math.min(8.0, tonumber(payload.x) or 0.0)),
@@ -3921,23 +3977,30 @@ RegisterNetEvent('snipz_adminmenu:server:controlInput', function(payload)
         h = tonumber(payload.h) or 0.0
     }
 
-    TriggerClientEvent('snipz_adminmenu:client:controlInput', target, source, input)
+    TriggerClientEvent('sxAdmin:client:controlInput', target, source, input)
 end)
 
-RegisterNetEvent('snipz_adminmenu:server:controlStop', function()
+RegisterNetEvent('sxAdmin:server:controlStop', function()
     local source = source
     local target = controlSessions[source]
     if target and GetPlayerName(target) then
-        TriggerClientEvent('snipz_adminmenu:client:controlledState', target, source, false)
+        TriggerClientEvent('sxAdmin:client:controlledState', target, source, false)
     end
 
     controlSessions[source] = nil
-    lastControlInput[source] = nil
-    TriggerClientEvent('snipz_adminmenu:client:controlStop', source)
+    TriggerClientEvent('sxAdmin:client:controlStop', source)
 end)
 
 local allowedInitialViews = {
     home = true,
+    dashboard = true,
+    live = true,
+    map = true,
+    comms = true,
+    spawner = true,
+    world = true,
+    tools = true,
+    housing = true,
     players = true,
     monitoring = true,
     moderation = true,
@@ -3952,6 +4015,13 @@ local allowedInitialViews = {
     settings = true
 }
 
+local function menuSnapshot(source)
+    sendChatSuggestions(source)
+    local snapshot = buildSnapshot(source)
+    snapshot.addons = getAddons(snapshot.self.permissions)
+    return snapshot
+end
+
 local function openMenu(source, options)
     if not hasPermission(source, 'menu') then
         notify(source, Config.Ace.DenyMessage, 'error')
@@ -3959,13 +4029,12 @@ local function openMenu(source, options)
         return
     end
 
-    sendChatSuggestions(source)
-    local snapshot = buildSnapshot(source)
+    local snapshot = menuSnapshot(source)
     if type(options) == 'table' and allowedInitialViews[options.view] then
         snapshot.initialView = options.view
     end
 
-    TriggerClientEvent('snipz_adminmenu:client:open', source, snapshot)
+    TriggerClientEvent('sxAdmin:client:open', source, snapshot)
 end
 
 local function openCoordFinder(source)
@@ -3976,18 +4045,18 @@ local function openCoordFinder(source)
     end
 
     sendChatSuggestions(source)
-    TriggerClientEvent('snipz_adminmenu:client:coordFinder', source)
+    TriggerClientEvent('sxAdmin:client:coordFinder', source)
 end
 
-RegisterNetEvent('snipz_adminmenu:server:open', function(options)
+RegisterNetEvent('sxAdmin:server:open', function(options)
     openMenu(source, options)
 end)
 
-RegisterNetEvent('snipz_adminmenu:server:coordFinder', function()
+RegisterNetEvent('sxAdmin:server:coordFinder', function()
     openCoordFinder(source)
 end)
 
-RegisterNetEvent('snipz_adminmenu:server:requestSnapshot', function()
+RegisterNetEvent('sxAdmin:server:requestSnapshot', function()
     local source = source
 
     if not hasPermission(source, 'menu') then
@@ -3995,17 +4064,10 @@ RegisterNetEvent('snipz_adminmenu:server:requestSnapshot', function()
         return
     end
 
-    local current = GetGameTimer()
-    local minInterval = math.max(500, tonumber(securityValue('SnapshotCooldown', 1000)) or 1000)
-    if lastSnapshotRequest[source] and current - lastSnapshotRequest[source] < minInterval then
-        return
-    end
-    lastSnapshotRequest[source] = current
-
     sendSnapshot(source)
 end)
 
-RegisterNetEvent('snipz_adminmenu:server:requestRemoteFeed', function(targets)
+RegisterNetEvent('sxAdmin:server:requestRemoteFeed', function(targets)
     local source = source
     local config = Config.RemoteFeed or {}
 
@@ -4027,7 +4089,7 @@ RegisterNetEvent('snipz_adminmenu:server:requestRemoteFeed', function(targets)
             if target and target ~= source and not seen[target] and GetPlayerName(target) then
                 seen[target] = true
                 skipped = skipped + 1
-                TriggerClientEvent('snipz_adminmenu:client:remoteFeedFrame', source, {
+                TriggerClientEvent('sxAdmin:client:remoteFeedFrame', source, {
                     target = target
                 })
             end
@@ -4075,7 +4137,7 @@ RegisterNetEvent('snipz_adminmenu:server:requestRemoteFeed', function(targets)
             requested = requested + 1
 
             if not captureResource then
-                TriggerClientEvent('snipz_adminmenu:client:remoteFeedFrame', source, {
+                TriggerClientEvent('sxAdmin:client:remoteFeedFrame', source, {
                     target = target,
                     error = ('%s is not started.'):format(resourceName)
                 })
@@ -4089,7 +4151,7 @@ RegisterNetEvent('snipz_adminmenu:server:requestRemoteFeed', function(targets)
 
                         local errorMessage, imageData = normalizeCaptureCallback(first, second)
                         if errorMessage or not imageData or imageData == '' then
-                            TriggerClientEvent('snipz_adminmenu:client:remoteFeedFrame', source, {
+                            TriggerClientEvent('sxAdmin:client:remoteFeedFrame', source, {
                                 target = target,
                                 error = cleanText(errorMessage or 'No frame returned.', 160)
                             })
@@ -4102,7 +4164,7 @@ RegisterNetEvent('snipz_adminmenu:server:requestRemoteFeed', function(targets)
                             image = ('data:image/%s;base64,%s'):format(mime, image)
                         end
 
-                        TriggerClientEvent('snipz_adminmenu:client:remoteFeedFrame', source, {
+                        TriggerClientEvent('sxAdmin:client:remoteFeedFrame', source, {
                             target = target,
                             image = image,
                             capturedAt = os.time()
@@ -4111,7 +4173,7 @@ RegisterNetEvent('snipz_adminmenu:server:requestRemoteFeed', function(targets)
                 end)
 
                 if not ok then
-                    TriggerClientEvent('snipz_adminmenu:client:remoteFeedFrame', source, {
+                    TriggerClientEvent('sxAdmin:client:remoteFeedFrame', source, {
                         target = target,
                         error = cleanText(err, 160)
                     })
@@ -4125,11 +4187,42 @@ RegisterNetEvent('snipz_adminmenu:server:requestRemoteFeed', function(targets)
     end
 end)
 
-RegisterNetEvent('snipz_adminmenu:server:adminAction', function(data)
+RegisterNetEvent('sxAdmin:server:adminAction', function(data)
     handleAction(source, data)
 end)
 
-AddEventHandler('snipz_adminmenu:server:consoleLog', function(level, message, sourceName)
+lib.callback.register('sxAdmin:server:accountHistory', function(source, data)
+    if not hasPermission(source, 'menu') then
+        return { ok = false, message = Config.Ace.DenyMessage }
+    end
+
+    local target = type(data) == 'table' and tonumber(data.target) or nil
+    if not target or not GetPlayerName(target) then
+        return { ok = false, message = 'Player is not online.' }
+    end
+
+    return { ok = true, account = accountSummary(target) }
+end)
+
+-- Quick-action access alone must never expose the roster or the rest of the menu.
+lib.callback.register('sxAdmin:server:wheelAccess', function(source, includeMenu)
+    local allowed = {}
+    for _, action in ipairs(Config.Wheel.Segments) do
+        if hasPermission(source, actionPermissions[action] or 'menu') then
+            allowed[#allowed + 1] = action
+        end
+    end
+    if includeMenu == true and hasPermission(source, 'menu') then
+        return { allowed = allowed, snapshot = menuSnapshot(source) }
+    end
+    return { allowed = allowed }
+end)
+
+AddEventHandler('playerDropped', function()
+    lastRemoteFeedRequest[source] = nil
+end)
+
+AddEventHandler('sxAdmin:server:consoleLog', function(level, message, sourceName)
     logConsole(level, message, sourceName)
 end)
 
@@ -4137,14 +4230,19 @@ exports('AddConsoleLog', function(level, message, sourceName)
     logConsole(level, message, sourceName)
 end)
 
-RegisterCommand(Config.Command, function(source)
+local function openMenuCommand(source)
     if source == 0 then
         print(('Use /%s in-game.'):format(Config.Command))
         return
     end
 
     openMenu(source)
-end, false)
+end
+
+RegisterCommand(Config.Command, openMenuCommand, false)
+if Config.MenuAlias and Config.MenuAlias ~= '' and Config.MenuAlias ~= Config.Command then
+    RegisterCommand(Config.MenuAlias, openMenuCommand, false)
+end
 
 RegisterCommand(Config.CoordFinderCommand or 'coordfinder', function(source)
     if source == 0 then
@@ -4154,6 +4252,22 @@ RegisterCommand(Config.CoordFinderCommand or 'coordfinder', function(source)
 
     openCoordFinder(source)
 end, false)
+
+for format, commandName in pairs(Config.CoordCopyCommands or {}) do
+    RegisterCommand(commandName, function(source)
+        if source == 0 then
+            print(('Use /%s in-game.'):format(commandName))
+            return
+        end
+
+        if not hasPermission(source, 'menu') then
+            notify(source, Config.Ace.DenyMessage, 'error')
+            return
+        end
+
+        TriggerClientEvent('sxAdmin:client:copyCoords', source, format)
+    end, false)
+end
 
 local chatSuggestionRefreshCommand = normalizedChatCommand((Config.ChatSuggestions or {}).RefreshCommand or 'adminsuggestions')
 if chatSuggestionRefreshCommand ~= '' then
@@ -4169,15 +4283,56 @@ if chatSuggestionRefreshCommand ~= '' then
     end, false)
 end
 
+-- /heal [id] and /feed [id]: no ID means you. They run the menu's own action, so the ACE check, self-target rules and
+-- cooldown are identical to the menu. The console has no "you", so it must pass an ID.
+local function runQuickCommand(source, args, action, usage)
+    local target = source
+    local rawTarget = args and args[1]
+
+    if rawTarget and rawTarget ~= '' then
+        target = tonumber(rawTarget)
+    end
+
+    if not target or target <= 0 then
+        notify(source, ('Usage: %s'):format(usage), 'error')
+        return
+    end
+
+    if source == 0 then
+        local ok, success, message = pcall(handlers[action], 0, { target = target })
+        if not ok then
+            print(('[%s] Quick command %s failed: %s'):format(RESOURCE, action, success))
+            return
+        end
+        notify(0, message or 'Done.', success == false and 'error' or 'success')
+        return
+    end
+
+    handleAction(source, { action = action, target = target })
+end
+
+local function registerQuickCommand(name, action)
+    name = normalizedChatCommand(name)
+    if name == '' then return end
+
+    local usage = ('/%s [id]'):format(name)
+    RegisterCommand(name, function(source, args)
+        runQuickCommand(source, args, action, usage)
+    end, false)
+end
+
+local quickCommands = Config.QuickCommands or {}
+registerQuickCommand(quickCommands.Heal or 'heal', 'player.heal')
+registerQuickCommand(quickCommands.Feed or 'feed', 'player.feed')
+
 AddEventHandler('playerConnecting', function(playerName, setKickReason, deferrals)
     local source = source
     deferrals.defer()
     Wait(0)
 
-    local identifiers = GetPlayerIdentifiers(source)
-    local banId, ban = findBanForIdentifiers(identifiers)
+    local banId, ban = connectionBan(source)
 
-    if ban then
+    if banId then
         ban.id = ban.id or banId
         deferrals.done(getBanMessage(ban))
         return
@@ -4188,6 +4343,21 @@ end)
 
 AddEventHandler('playerJoining', function()
     local source = source
+    recordIdentity(source)
+
+    local _, linkedBan, via = connectionBan(source)
+    if linkedBan and via == 'hardware' and Config.Security.AlertBanMatches then
+        for _, id in ipairs(GetPlayers()) do
+            local staffId = tonumber(id)
+            if staffId and hasPermission(staffId, 'menu') then
+                notify(staffId, ('%s shares a hardware token with banned account %s.'):format(
+                    cleanText(GetPlayerName(source) or 'Unknown', 40),
+                    cleanText(linkedBan.name or 'unknown', 40)
+                ), 'warning')
+            end
+        end
+    end
+
     CreateThread(function()
         Wait(3500)
         if GetPlayerName(source) then
@@ -4227,24 +4397,22 @@ AddEventHandler('playerDropped', function(reason)
     txAdminAdmins[source] = nil
     returnCoords[source] = nil
     chatMuted[source] = nil
+    voiceMuted[source] = nil
+    frozen[source] = nil
     escortSessions[source] = nil
-    lastRemoteFeedRequest[source] = nil
-    lastSnapshotRequest[source] = nil
-    lastAction[source] = nil
-    lastControlInput[source] = nil
 
     for target, admin in pairs(escortSessions) do
         if admin == source or target == source then
             escortSessions[target] = nil
             if GetPlayerName(target) then
-                TriggerClientEvent('snipz_adminmenu:client:escort', target, source, false)
+                TriggerClientEvent('sxAdmin:client:escort', target, source, false)
             end
         end
     end
 
     local controlledTarget = controlSessions[source]
     if controlledTarget and GetPlayerName(controlledTarget) then
-        TriggerClientEvent('snipz_adminmenu:client:controlledState', controlledTarget, source, false)
+        TriggerClientEvent('sxAdmin:client:controlledState', controlledTarget, source, false)
     end
     controlSessions[source] = nil
 
@@ -4252,7 +4420,7 @@ AddEventHandler('playerDropped', function(reason)
         if target == source then
             controlSessions[admin] = nil
             if GetPlayerName(admin) then
-                TriggerClientEvent('snipz_adminmenu:client:controlStop', admin)
+                TriggerClientEvent('sxAdmin:client:controlStop', admin)
             end
         end
     end
@@ -4276,26 +4444,12 @@ AddEventHandler('chatMessage', function(source, name, message)
 end)
 
 CreateThread(function()
+    bans = loadJsonFile(Config.Security.BanFile, {})
+    warnings = loadJsonFile(Config.Security.WarningsFile, {})
+    identities = loadJsonFile(Config.Security.IdentitiesFile, {})
+    notes = loadJsonFile(Config.Security.NotesFile, {})
+    staffTags = loadJsonFile(Config.Security.StaffTagsFile, {})
     math.randomseed(GetGameTimer() + os.time())
-
-    if ensureStorageSchema() then
-        local ok, err = pcall(loadStoresFromDatabase)
-        if ok then
-            storageReady = true
-            pcall(migrateLegacyJsonStores)
-            print(('[%s] Persistence backend: MySQL database (table %s).'):format(RESOURCE, STORAGE_TABLE))
-        else
-            print(('[%s] Failed to read persistence tables, using JSON files instead: %s'):format(RESOURCE, err))
-        end
-    end
-
-    if not storageReady then
-        bans = loadJsonFile(Config.Security.BanFile, {})
-        warnings = loadJsonFile(Config.Security.WarningsFile, {})
-        notes = loadJsonFile(Config.Security.NotesFile, {})
-        staffTags = loadJsonFile(Config.Security.StaffTagsFile, {})
-        print(('[%s] Persistence backend: local JSON files (oxmysql not detected).'):format(RESOURCE))
-    end
 
     print(('[%s] Loaded. ACE root: %s'):format(RESOURCE, Config.Ace.Root))
     logConsole('info', ('Loaded. ACE root: %s'):format(Config.Ace.Root), RESOURCE)
