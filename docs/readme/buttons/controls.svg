@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="114" height="42" viewBox="0 0 114 42">
+  <title>Controls</title>
+  <rect x=".5" y=".5" width="113" height="41" rx="7" fill="#142035" stroke="#344b69"/>
+  <path transform="translate(13 11)" d="M1 4H19V16H1ZM4 8h.15M8 8h.15M12 8h.15M16 8h.15M5 12h10" fill="none" stroke="#93c5fd" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="41" y="26" fill="#eff6ff" font-family="Arial, sans-serif" font-size="14" font-weight="bold">Controls</text>
+</svg>

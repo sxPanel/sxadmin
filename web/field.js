@@ -368,7 +368,7 @@ const fieldControls = (() => {
         root.innerHTML = `
             <div class="field-hud">
                 <header>
-                    <h1><svg viewBox="0 0 32 37" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M16 1 30 6v12q0 9-14 18Q2 27 2 18V6Zm0 3L5 8v10q0 7 11 14 11-7 11-14V8Z"/><path d="M10 10h14l-3 4H8Zm-2 6h13l3 4H11Zm3 6h13l-4 4H8Z"/></svg>Admin menu</h1>
+                    <h1><svg viewBox="0 0 32 37" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M16 1 30 6v12q0 9-14 18Q2 27 2 18V6Zm0 3L5 8v10q0 7 11 14 11-7 11-14V8Z"/><path d="M12.5 9.5h11.5l-3 3h-8.5a1 1 0 0 0 0 2h7.5q3 0 4 3l-5 5h-11l3-3h8.7a1 1 0 0 0 0-2h-7.2a4 4 0 0 1 0-8Z"/></svg>Admin menu</h1>
                     <nav aria-label="Admin categories"></nav>
                     <div class="field-utility"><button data-field-action="duty.toggle" hidden></button><button data-field-close><kbd>Esc</kbd>Close</button></div>
                 </header>

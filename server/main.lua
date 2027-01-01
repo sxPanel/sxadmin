@@ -371,50 +371,50 @@ local function hasPermission(source, permission)
     return hasSnipzAcePermission(source, permission)
 end
 
-local function fxPanelModerationConfig()
+local function sxPanelModerationConfig()
     local integrations = Config.Integrations or {}
-    return integrations.FxPanelModeration or {}
+    return integrations.SxPanelModeration or {}
 end
 
-local function fxPanelModerationEnabled()
-    return fxPanelModerationConfig().Enabled == true
+local function sxPanelModerationEnabled()
+    return sxPanelModerationConfig().Enabled == true
 end
 
-local function fxPanelModerationResource()
-    local resourceName = cleanText(fxPanelModerationConfig().Resource or 'monitor', 64)
+local function sxPanelModerationResource()
+    local resourceName = cleanText(sxPanelModerationConfig().Resource or 'monitor', 64)
     if resourceName == '' then resourceName = 'monitor' end
     return resourceName
 end
 
-local function ensureFxPanelModerationPermission(source, permission)
+local function ensureSxPanelModerationPermission(source, permission)
     if source == 0 then
-        return false, 'FxPanel moderation actions require an authenticated in-game admin.'
+        return false, 'sxPanel moderation actions require an authenticated in-game admin.'
     end
 
-    local resourceName = fxPanelModerationResource()
+    local resourceName = sxPanelModerationResource()
     if not resourceStarted(resourceName) then
-        return false, ('FxPanel moderation resource "%s" is not started.'):format(resourceName)
+        return false, ('sxPanel moderation resource "%s" is not started.'):format(resourceName)
     end
 
-    local config = fxPanelModerationConfig()
+    local config = sxPanelModerationConfig()
     if config.CheckPermissions ~= false then
         local ok, allowedOrError = pcall(function()
             return exports[resourceName]:hasPermission(source, permission)
         end)
 
         if not ok then
-            return false, ('FxPanel permission check failed: %s'):format(cleanText(allowedOrError, 160))
+            return false, ('sxPanel permission check failed: %s'):format(cleanText(allowedOrError, 160))
         end
 
         if allowedOrError ~= true then
-            return false, ('FxPanel denied this action. Missing %s.'):format(permission)
+            return false, ('sxPanel denied this action. Missing %s.'):format(permission)
         end
     end
 
     return true, nil, resourceName
 end
 
-local function formatFxPanelDuration(value)
+local function formatSxPanelDuration(value)
     local minutes = tonumber(value)
     if not minutes or minutes <= 0 then
         local text = cleanText(value, 80)
@@ -440,10 +440,10 @@ local function formatFxPanelDuration(value)
     return ('%s minutes'):format(minutes)
 end
 
-local function runFxPanelModerationExport(source, exportName, permission, target, reason, duration)
-    if not fxPanelModerationEnabled() then return nil end
+local function runSxPanelModerationExport(source, exportName, permission, target, reason, duration)
+    if not sxPanelModerationEnabled() then return nil end
 
-    local allowed, permissionError, resourceName = ensureFxPanelModerationPermission(source, permission)
+    local allowed, permissionError, resourceName = ensureSxPanelModerationPermission(source, permission)
     if not allowed then return false, permissionError end
 
     local ok, exportError = pcall(function()
@@ -456,12 +456,12 @@ local function runFxPanelModerationExport(source, exportName, permission, target
         elseif exportName == 'sendAnnouncement' then
             exports[resourceName]:sendAnnouncement(source, reason)
         else
-            error(('Unknown FxPanel export %s'):format(tostring(exportName)))
+            error(('Unknown sxPanel export %s'):format(tostring(exportName)))
         end
     end)
 
     if not ok then
-        return false, ('FxPanel %s export failed: %s'):format(exportName, cleanText(exportError, 160))
+        return false, ('sxPanel %s export failed: %s'):format(exportName, cleanText(exportError, 160))
     end
 
     return true
@@ -2127,12 +2127,12 @@ handlers.announce = function(source, data)
     local message = cleanText(data.message, 180)
     if message == '' then return false, 'Announcement is empty.' end
 
-    local fxPanelHandled, fxPanelError = runFxPanelModerationExport(source, 'sendAnnouncement', 'announcement', nil, message)
-    if fxPanelHandled == false then return false, fxPanelError end
+    local sxPanelHandled, sxPanelError = runSxPanelModerationExport(source, 'sendAnnouncement', 'announcement', nil, message)
+    if sxPanelHandled == false then return false, sxPanelError end
 
-    if fxPanelHandled == true then
+    if sxPanelHandled == true then
         logAction(source, 'Announcement', 'All players', message)
-        return true, 'Announcement sent through FxPanel.'
+        return true, 'Announcement sent through sxPanel.'
     end
 
     TriggerClientEvent('sxAdmin:client:announcement', -1, {
@@ -2296,16 +2296,16 @@ handlers['player.warn'] = function(source, data)
     local reason = cleanText(data.reason, 220)
     if reason == '' then reason = 'No reason provided' end
 
-    local fxPanelHandled, fxPanelError = runFxPanelModerationExport(source, 'warnPlayer', 'players.warn', target, reason)
-    if fxPanelHandled == false then return false, fxPanelError end
+    local sxPanelHandled, sxPanelError = runSxPanelModerationExport(source, 'warnPlayer', 'players.warn', target, reason)
+    if sxPanelHandled == false then return false, sxPanelError end
 
     addLocalWarning(source, target, reason)
-    if fxPanelHandled ~= true then
+    if sxPanelHandled ~= true then
         notify(target, ('Warning: %s'):format(reason), 'warning')
     end
 
     logAction(source, 'Warn', actorName(target), reason)
-    return true, fxPanelHandled == true and 'Warning issued through FxPanel.' or 'Warning issued.'
+    return true, sxPanelHandled == true and 'Warning issued through sxPanel.' or 'Warning issued.'
 end
 
 handlers['player.warnEdit'] = function(source, data)
@@ -2362,12 +2362,12 @@ handlers['player.kick'] = function(source, data)
     local reason = cleanText(data.reason, 220)
     if reason == '' then reason = 'Kicked by staff.' end
 
-    local fxPanelHandled, fxPanelError = runFxPanelModerationExport(source, 'kickPlayer', 'players.kick', target, reason)
-    if fxPanelHandled == false then return false, fxPanelError end
+    local sxPanelHandled, sxPanelError = runSxPanelModerationExport(source, 'kickPlayer', 'players.kick', target, reason)
+    if sxPanelHandled == false then return false, sxPanelError end
 
     logAction(source, 'Kick', actorName(target), reason)
-    if fxPanelHandled == true then
-        return true, 'Player kicked through FxPanel.'
+    if sxPanelHandled == true then
+        return true, 'Player kicked through sxPanel.'
     end
 
     DropPlayer(target, reason)
@@ -2382,13 +2382,13 @@ handlers['player.ban'] = function(source, data)
     if reason == '' then reason = 'Banned by staff.' end
 
     local minutes = tonumber(data.duration) or 0
-    local fxPanelDuration = formatFxPanelDuration(data.duration)
-    local fxPanelHandled, fxPanelError = runFxPanelModerationExport(source, 'banPlayer', 'players.ban', target, reason, fxPanelDuration)
-    if fxPanelHandled == false then return false, fxPanelError end
+    local sxPanelDuration = formatSxPanelDuration(data.duration)
+    local sxPanelHandled, sxPanelError = runSxPanelModerationExport(source, 'banPlayer', 'players.ban', target, reason, sxPanelDuration)
+    if sxPanelHandled == false then return false, sxPanelError end
 
-    logAction(source, 'Ban', actorName(target), ('%s (%s)'):format(reason, fxPanelDuration))
-    if fxPanelHandled == true then
-        return true, 'Player banned through FxPanel.'
+    logAction(source, 'Ban', actorName(target), ('%s (%s)'):format(reason, sxPanelDuration))
+    if sxPanelHandled == true then
+        return true, 'Player banned through sxPanel.'
     end
 
     local expires = minutes > 0 and (now() + (minutes * 60)) or 0

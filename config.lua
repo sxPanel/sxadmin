@@ -81,8 +81,8 @@ Config.Integrations = {
     -- Inventory used for giving, removing and searching items, stashes and trunks.
     InventoryResource = 'ox_inventory',
 
-    -- Moderation history. When enabled, warns, kicks and bans go through FxPanel/txAdmin.
-    FxPanelModeration = {
+    -- Send warnings, kicks, bans and announcements through sxPanel. Set Enabled to false for local handling.
+    SxPanelModeration = {
         Enabled = true,
         Resource = 'monitor',
         CheckPermissions = true
@@ -263,11 +263,11 @@ Config.PermissionBridge = {
         -- Since `add_ace group.admin command allow` grants every `command.*` via
         -- inheritance, leaving this on hands full menu access to every admin and
         -- bypasses the granular sxAdmin.* ACE checks. Re-enable only if you
-        -- actually bridge to fxpanel/Badger and understand the command.* leak.
+        -- use external aliases and have reviewed inherited command permissions.
         Enabled = false,
         FullAccess = {
-            'fxpanel.admin',
-            'fxpanel.owner',
+            'sxpanel.admin',
+            'sxpanel.owner',
             'badger.admin',
             'badger.owner',
             'BadgerTools.Admin',
@@ -275,14 +275,14 @@ Config.PermissionBridge = {
             'BadgerStaffPanel.Owner'
         },
         PermissionTemplates = {
-            'fxpanel.%s',
+            'sxpanel.%s',
             'badger.%s',
             'BadgerStaffPanel.%s'
         },
         PermissionMap = {
             menu = {
-                'fxpanel.menu',
-                'fxpanel.staff',
+                'sxpanel.menu',
+                'sxpanel.staff',
                 'badger.menu',
                 'badger.staff',
                 'BadgerStaffPanel.Access',
@@ -294,7 +294,7 @@ Config.PermissionBridge = {
                 'command.ban'
             },
             players = {
-                'fxpanel.players',
+                'sxpanel.players',
                 'badger.players',
                 'BadgerStaffPanel.Players',
                 'command.spectate',
@@ -326,7 +326,7 @@ Config.PermissionBridge = {
             console = { 'command.refresh', 'command.ensure', 'command.restart', 'command.start', 'command.stop', 'console.write' },
             ['console.all'] = { 'console.write', 'command.refresh', 'command.ensure', 'command.restart', 'command.start', 'command.stop' },
             staff = { 'command.staff', 'command.duty' },
-            manageAdmins = { 'fxpanel.manageadmins', 'fxpanel.manage_admins', 'txadmin.manageadmins', 'txadmin.manage_admins', 'command.add_principal', 'command.remove_principal' },
+            manageAdmins = { 'sxpanel.manageadmins', 'sxpanel.manage_admins', 'txadmin.manageadmins', 'txadmin.manage_admins', 'command.add_principal', 'command.remove_principal' },
             blips = { 'command.blips', 'command.names', 'command.ids' },
             destructive = { 'command.deletechar', 'command.wipe', 'command.clearinventory' }
         }

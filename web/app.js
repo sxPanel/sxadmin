@@ -2721,7 +2721,7 @@ function renderModeration() {
                             <small>${escapeHtml(ban.bannedBy || ban.actor || ban.admin || 'Staff')}${ban.expires ? ` · until ${escapeHtml(new Date(ban.expires * 1000).toLocaleString())}` : ' · permanent'}</small>
                         </div>
                         ${can('ban') ? `<button class="btn ghost sm" data-unban="${escapeHtml(ban.id)}">${icon('undo')}<span>Unban</span></button>` : ''}
-                    </article>`).join('') || empty(query ? 'No bans match.' : 'No active bans in the local list. FxPanel bans live in txAdmin.', 'ban')}
+                    </article>`).join('') || empty(query ? 'No bans match.' : 'No active local bans. Check sxPanel for bans issued there.', 'ban')}
             </div>`, { iconName: 'ban', right: chip(bans.length) })}
 
         <div class="stack">
